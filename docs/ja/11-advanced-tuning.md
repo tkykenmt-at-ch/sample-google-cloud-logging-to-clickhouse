@@ -16,10 +16,11 @@
 | 同じ条件のダッシュボードを何度も開く | [3](#3-同じ条件を繰り返すクエリにはクエリ条件キャッシュが効く) | クエリ条件キャッシュ（既定で有効） | 1 億 5,000 万行 → 1.2 万行（2 回目以降） |
 | リクエスト ID などで 1 件を探すのが遅い | [4](#4-1-件を-id-で探すときは索引を足す) | ブルームフィルタの索引 | 5,000 万行 → 46 万行 |
 | 属性（`LogAttributes`）での集計や絞り込みが遅い | [5](#5-よく使う属性は列に取り出す) | 取り込み時に計算する列 | 2.5 秒 → 0.07 秒 |
-| 索引や列を足したあと、過去の行への反映が終わらない | [6](#6-過去の行への反映はパーティションごとに流す) | パーティションごとに流し、`system.mutations` を見る | なし |
-| 一部の利用者の重いクエリがほかの検索を遅くする | [7](#7-利用者ごとに上限を決める) | 設定プロファイル | なし |
-| 検索と取り込みが計算資源を取り合う | [8](#8-検索と取り込みでサービスを分ける) | 読み取り専用のサービスを分ける | なし |
-| 検索がなくても計算資源を使い続ける | [9](#9-取り込みとマージの負荷を見る) | `system.part_log` でテーブルごとのマージを見る | なし |
+| 同じ集計クエリを毎日や定期的に流している | [6](#6-繰り返し流す集計クエリは-mv-にする) | 集計クエリをそのまま MV（refreshable MV）にする | 4,062 万行 → 240 行 |
+| 索引や列を足したあと、過去の行への反映が終わらない | [7](#7-過去の行への反映はパーティションごとに流す) | パーティションごとに流し、`system.mutations` を見る | なし |
+| 一部の利用者の重いクエリがほかの検索を遅くする | [8](#8-利用者ごとに上限を決める) | 設定プロファイル | なし |
+| 検索と取り込みが計算資源を取り合う | [9](#9-検索と取り込みでサービスを分ける) | 読み取り専用のサービスを分ける | なし |
+| 検索がなくても計算資源を使い続ける | [10](#10-取り込みとマージの負荷を見る) | `system.part_log` でテーブルごとのマージを見る | なし |
 
 後から足す手当ての多くは、テーブルを作り直さずに `ALTER` で足せます。
 変更ごとの手間は[付録](#付録変更の手間)にまとめています。
@@ -136,7 +137,7 @@ SQL コンソールや Grafana で手で書くクエリは、自分で並び順�
 
 ```sql
 ALTER TABLE gcl.gcl_logs_v1 ADD INDEX idx_insert_id InsertId TYPE bloom_filter(0.01) GRANULARITY 1;
--- 過去の行にも索引を作る（6 のとおりパーティションごとに）
+-- 過去の行にも索引を作る（7 のとおりパーティションごとに）
 ALTER TABLE gcl.gcl_logs_v1 MATERIALIZE INDEX idx_insert_id IN PARTITION '2026-11-23';
 ```
 
@@ -165,7 +166,7 @@ Map の 1 つのキーだけを読むクエリでも、Map の列そのものを
 ALTER TABLE gcl.gcl_logs_v1
     ADD COLUMN HttpRoute LowCardinality(String) MATERIALIZED LogAttributes['http.route'],
     ADD COLUMN UserId String MATERIALIZED LogAttributes['user_id'];
--- 過去の行にも値を入れる（6 のとおりパーティションごとに）
+-- 過去の行にも値を入れる（7 のとおりパーティションごとに）
 ALTER TABLE gcl.gcl_logs_v1 MATERIALIZE COLUMN HttpRoute IN PARTITION '2026-11-23';
 ```
 
@@ -193,7 +194,85 @@ GROUP BY key ORDER BY queries DESC LIMIT 20;
 - 値の種類が少ない属性は `LowCardinality(String)` にします。数値の属性は `toUInt16OrZero(LogAttributes['http.status_code'])` のように数値の型にすると、範囲での絞り込みや `minmax` の索引を使えます。
 - 列を足すと、取り込みの CPU が増えます。計測では、列 3 本で 100 万行あたり約 0.46 CPU 秒でした（[よくあるクエリの「取り込みへの影響」](10-query-patterns.md#取り込みへの影響)）。
 
-## 6. 過去の行への反映はパーティションごとに流す
+## 6. 繰り返し流す集計クエリは MV にする
+
+毎日の集計や定期的なレポートのように同じ集計クエリを繰り返し流しているなら、そのクエリをそのまま MV にします。
+MV が集計の結果をテーブルに持つので、見るときはそのテーブルを読むだけで済みます。
+候補は、1 のクエリの `ORDER BY` を `runs DESC` に変えて、回数の多い集計を上から見て探します。
+
+MV には、INSERT のたびに動く MV（[よくあるクエリの 6](10-query-patterns.md#6-繰り返し見る集計は-mv-にする)）と、決まった時刻に動く refreshable MV があります（[公式ドキュメント](https://clickhouse.com/docs/concepts/features/materialized-views/refreshable-materialized-view)）。
+
+| | INSERT のたびに動く MV | refreshable MV |
+|---|---|---|
+| 動くとき | パイプの INSERT のたび | `REFRESH EVERY 1 DAY` などで決めた時刻 |
+| 集計の鮮度 | ほぼ即時 | 次に動くまで遅れる |
+| 取り込みへの影響 | INSERT ごとに CPU とパーツが増える。MV が例外を出すと、そのバッチは L1 にも届かない | 取り込みとは別に動き、失敗しても取り込みは止まらない |
+| 集計の条件を変えたとき | 変えたあとに入る行にだけ効く | 次に動く回から効く |
+| 向いている集計 | ダッシュボードのように直近の値をすぐ見たい集計 | 日ごと・月ごとの集計やレポート |
+
+日ごとの集計で、結果が翌日にそろえばよいなら、refreshable MV のほうが扱いやすくなります。
+次の例は、毎日 1 時（日本時間）に、前日と前々日の件数を集計し直して追記します。
+`Client` と `UrlPath` は[よくあるクエリの 5](10-query-patterns.md#5-毎回の文字列の加工は取り込み時の列にする)で足す列です。
+列がなければ、同じ式をそのまま書きます。
+
+```sql
+CREATE TABLE gcl.daily_requests
+(
+    Day Date,
+    Client LowCardinality(String),
+    Section LowCardinality(String),
+    HttpStatus UInt16,
+    Requests UInt64,
+    RefreshedAt DateTime
+)
+ENGINE = ReplacingMergeTree(RefreshedAt)
+PARTITION BY toYYYYMM(Day)
+ORDER BY (Day, Client, Section, HttpStatus);
+
+CREATE MATERIALIZED VIEW gcl.daily_requests_rmv
+REFRESH EVERY 1 DAY OFFSET 16 HOUR   -- 16:00 UTC（日本時間 1 時）
+APPEND TO gcl.daily_requests
+AS SELECT
+    toDate(Timestamp, 'Asia/Tokyo') AS Day,
+    Client,
+    splitByChar('/', UrlPath)[2] AS Section,
+    HttpStatus,
+    count() AS Requests,
+    now() AS RefreshedAt
+FROM gcl.gcl_logs_v1
+WHERE Timestamp >= toDateTime(toDate(now(), 'Asia/Tokyo') - 2, 'Asia/Tokyo')
+  AND Timestamp < toDateTime(toDate(now(), 'Asia/Tokyo'), 'Asia/Tokyo')
+  AND ServiceName = 'http_load_balancer/web-frontend'
+GROUP BY Day, Client, Section, HttpStatus;
+```
+
+```sql
+-- 見るとき（FINAL で同じ組の行を 1 行にそろえる）
+SELECT Day, Client, Section, HttpStatus, Requests
+FROM gcl.daily_requests FINAL
+WHERE Day = '2026-11-23'
+ORDER BY Requests DESC LIMIT 20;
+```
+
+| 読み方（ロードバランサのログ 1 日分） | 読んだ行 | 読んだ量 | 時間 |
+|---|---|---|---|
+| 集計クエリをそのまま流す | 4,062 万 | 989 MiB | 2.66〜2.83 秒 |
+| refreshable MV の集計先を `FINAL` で読む | 240 | 4.55 KiB | 0.01 秒未満 |
+
+1 日分を集計する 1 回の refresh は 3.9 秒でした。
+
+- `REFRESH EVERY 1 DAY` は UTC の 0 時に合わせて動きます。日本時間で日を区切るときは、`OFFSET` でずらします。
+- 前々日まで集計し直すのは、遅れて届いたログを拾うためです。同じ日・同じ組の行は、ReplacingMergeTree が `RefreshedAt` の新しい 1 行にそろえます。
+- そろえるのはマージのときなので、読むときは `FINAL` を付けます。計測では、同じ refresh を 2 回流すと行は 240 行（2 倍）になり、`FINAL` を付けると 120 行で、件数の合計も 1 回分と一致しました。
+- 件数を足し上げる SummingMergeTree で受けると、集計し直すたびに件数が重なります。`APPEND` の書き込みは不可分ではないので（[CREATE VIEW](https://clickhouse.com/docs/reference/statements/create/view#refreshable-materialized-view)）、途中で失敗した回の行も残りえます。ReplacingMergeTree なら、次の回の行で置き換わります。
+- MV を作ると、すぐに 1 回目が動きます（`EMPTY` を付けると、次の時刻まで待ちます）。過去の日の分は、同じ `SELECT` の日付を固定して `INSERT INTO gcl.daily_requests SELECT …` で入れます。
+- 状態は `system.view_refreshes` の `status`、`last_success_time`、`next_refresh_time`、`exception` で見ます。`SYSTEM REFRESH VIEW gcl.daily_requests_rmv` で、時刻を待たずに動かせます。
+
+当日の値をすぐに見たいときは、INSERT のたびに動く MV にします。
+その場合は、[よくあるクエリの「MV の制約」と「取り込みへの影響」](10-query-patterns.md#mv-の制約)を先に確かめます。
+どちらの MV でも、分ける列の値の種類が多いと、集計先はほとんど小さくなりません（[よくあるクエリの 6](10-query-patterns.md#6-繰り返し見る集計は-mv-にする)）。
+
+## 7. 過去の行への反映はパーティションごとに流す
 
 `MATERIALIZE INDEX`、`MATERIALIZE COLUMN`、`MATERIALIZE PROJECTION` は、既存のパーツを書き直すミューテーションとして裏で動きます。
 テーブル全体に一度に流すと、大きなパーツを書き直すあいだ、計算資源とメモリを使い続けます。
@@ -225,7 +304,7 @@ KILL MUTATION WHERE database = 'gcl' AND table = 'gcl_logs_v1' AND mutation_id =
 索引や列を足すだけなら、新しく取り込む行には足した時点から反映されます。
 過去の行への反映は、検索で使う期間だけに絞ることもできます。
 
-## 7. 利用者ごとに上限を決める
+## 8. 利用者ごとに上限を決める
 
 一部の利用者が重いクエリを流して、ほかの検索が遅くなる場合は、設定プロファイルで利用者ごとに上限を決めます（[CREATE SETTINGS PROFILE](https://clickhouse.com/docs/reference/statements/create/settings-profile)）。
 Grafana や BI ツールのように、つなぎ先ごとに専用のユーザーを作れる場合に使えます。
@@ -244,7 +323,7 @@ GRANT SELECT ON gcl.* TO grafana_viewer;
 - 値は、1 の `system.query_log` で今のクエリの時間とメモリを見てから決めます。
 - 読み取りだけのユーザーにするなら、プロファイルに `readonly = 1` も入れます。
 
-## 8. 検索と取り込みでサービスを分ける
+## 9. 検索と取り込みでサービスを分ける
 
 取り込みとマージは常に計算資源を使うので、検索が集中すると互いに取り合います。
 ClickHouse Cloud では、同じデータを共有する読み取り専用のサービスを足して、検索をそちらに向けられます（[Warehouses](https://clickhouse.com/docs/products/cloud/features/infrastructure/warehouses)、Scale と Enterprise のプラン）。
@@ -255,10 +334,10 @@ ClickHouse Cloud では、同じデータを共有する読み取り専用のサ
 - ClickStack は、Cloud の画面で開いたサービスに対してクエリを流します。読み取り専用のサービスから ClickStack を開けば、検索はそのサービスで動きます。ただし、ダッシュボード、保存済みの検索、アラート、ソースはサービスごとに持つので、作り直しが要ります（[Using ClickStack with read-only compute](https://clickhouse.com/docs/clickstack/self-configured/deployment/managed#additional-tasks)）。
 
 サービスを分けても、1 本のクエリが読む量は変わりません。
-読み飛ばせていないクエリは、2〜5 で先に直します。
+読み飛ばせていないクエリは、2〜6 で先に直します。
 公式ドキュメントは、保存量が月 100 TB 程度より小さければ、1 つのサービスで足りることが多いとしています（[Isolating read and write workloads](https://clickhouse.com/docs/clickstack/self-configured/managing/isolating-read-write)）。
 
-## 9. 取り込みとマージの負荷を見る
+## 10. 取り込みとマージの負荷を見る
 
 検索がない時間帯にも、取り込みとマージは計算資源を使います。
 Pub/Sub のパイプの 1 回の INSERT は、L0、L1、集計テーブルのそれぞれにパーツを作り、これらのパーツは裏でマージされます。
@@ -294,9 +373,9 @@ L1 は日ごとのパーティションと `ttl_only_drop_parts = 1` なので�
 | 取り込み時に計算する列の追加 | `ADD COLUMN … MATERIALIZED` と `MATERIALIZE COLUMN` | 不要 |
 | 索引の追加と削除 | `ADD INDEX` と `MATERIALIZE INDEX`、`DROP INDEX` | 不要 |
 | Projection の追加 | `ADD PROJECTION` と `MATERIALIZE PROJECTION` | 不要 |
-| 集計テーブル（MV）の追加 | [運用の「L3 の追加」](07-operations.md#l3-の追加) | 不要 |
+| 集計テーブル（MV）の追加 | [運用の「L3 の追加」](07-operations.md#l3-の追加)、6 | 不要 |
 | 保持期間の変更 | `MODIFY TTL`（[運用](07-operations.md#保持期間を変える)） | 不要 |
-| 設定プロファイル、読み取り専用のサービス | 7、8 | 不要 |
+| 設定プロファイル、読み取り専用のサービス | 8、9 | 不要 |
 | 並び順、パーティション、列の型の変更 | [運用の付録 A3](07-operations.md#a3-型order-bypartition-byエンジンの変更bluegreen)（Blue/Green） | 必要 |
 
 ## 計測の条件
@@ -304,8 +383,8 @@ L1 は日ごとのパーティションと `ttl_only_drop_parts = 1` なので�
 | 項目 | 値 |
 |---|---|
 | ClickHouse Cloud | GCP asia-northeast1、1 レプリカ、自動スケール、26.8.1 |
-| 2、3 のデータ | [よくあるクエリ](10-query-patterns.md#計測の条件)と同じ合成ログ（`tune.logs`、2026-11-22〜24 の 1 億 5,000 万行） |
-| 4、6 のデータ | `tune.logs` の 2026-11-23 の 1 日分を写したテーブル（`tune.logs_d`、5,000 万行） |
+| 2、3、6 のデータ | [よくあるクエリ](10-query-patterns.md#計測の条件)と同じ合成ログ（`tune.logs`、2026-11-22〜24 の 1 億 5,000 万行） |
+| 4、7 のデータ | `tune.logs` の 2026-11-23 の 1 日分を写したテーブル（`tune.logs_d`、5,000 万行） |
 | 5 のデータ | 属性を 12 個持つ合成ログ 2,000 万行を、Map の保存形式だけを変えた 2 つのテーブルに入れたもの（`tune.attrs_basic`、`tune.attrs_buckets`）。どちらも 1 つのパーツにマージしてから計測 |
 | 回数 | 3 回ずつ。3 以外は `use_query_condition_cache = 0` |
 | 読んだ量と時間 | `system.query_log` の `read_rows`、`read_bytes`、`query_duration_ms` |
@@ -319,8 +398,8 @@ INSERT、`OPTIMIZE`、ミューテーションは `tools/chq.py` の待ち時間
 1 文ずつ実行し、`system.processes` と `system.mutations` で終わったことを確かめてから次に進みます。
 
 ```bash
-# verify/advanced_tuning/ の 10、20、30、40 の SQL を、上の注意のとおり 1 文ずつ実行してから
-python3 verify/query_patterns/bench.py --service <id> t1_ t2_ t3_
+# verify/advanced_tuning/ の 10〜50 の SQL を、上の注意のとおり 1 文ずつ実行してから
+python3 verify/query_patterns/bench.py --service <id> t1_ t2_ t3_ t4_
 ```
 
 計測が終わったら `DROP DATABASE tune` で消します。

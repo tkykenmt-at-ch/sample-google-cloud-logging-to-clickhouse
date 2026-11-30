@@ -88,7 +88,7 @@ The same documents are also on the [docs site](https://tkykenmt-at-ch.github.io/
 | [Troubleshooting](docs/en/08-troubleshooting.md) | Narrowing down ingest delay, MV failures, inserts spanning too many partitions, and part counts from the symptom |
 | [Findings](docs/en/09-findings.md) | Observed behavior and measurements |
 | [Query patterns](docs/en/10-query-patterns.md) | LIKE versus full-text search, filtering on the sort key, chart conditions, columns computed at insert time, and MVs with their ClickStack constraints, each with measurements |
-| [Tuning in operation](docs/en/11-advanced-tuning.md) | Finding slow queries, sorting the latest N rows, the query condition cache, indexes for ID lookups, copying attributes into columns, filling existing rows, per-user limits, separate services, and merge load, organized by symptom |
+| [Tuning in operation](docs/en/11-advanced-tuning.md) | Finding slow queries, sorting the latest N rows, the query condition cache, indexes for ID lookups, copying attributes into columns, turning repeated aggregation queries into MVs, filling existing rows, per-user limits, separate services, and merge load, organized by symptom |
 
 <details>
 <summary><b>Repository layout</b></summary>

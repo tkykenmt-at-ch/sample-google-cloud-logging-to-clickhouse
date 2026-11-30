@@ -61,6 +61,9 @@ CASES = {
     "t3_filter_basic": "SELECT count() FROM tune.attrs_basic WHERE LogAttributes['user_id'] = '12345'",
     "t3_filter_buckets": "SELECT count() FROM tune.attrs_buckets WHERE LogAttributes['user_id'] = '12345'",
     "t3_filter_column": "SELECT count() FROM tune.attrs_buckets WHERE UserId = '12345'",
+    # 10. A daily aggregation run as is versus the table its refreshable MV fills (verify/advanced_tuning/50_refreshable_mv.sql)
+    "t4_daily_raw":    "SELECT toDate(Timestamp, 'Asia/Tokyo') AS Day, Client, splitByChar('/', UrlPath)[2] AS Section, HttpStatus, count() AS Requests FROM tune.logs WHERE Timestamp >= toDateTime('2026-11-23 00:00:00', 'Asia/Tokyo') AND Timestamp < toDateTime('2026-11-24 00:00:00', 'Asia/Tokyo') AND ServiceName = 'http_load_balancer/web-frontend' GROUP BY Day, Client, Section, HttpStatus ORDER BY Requests DESC LIMIT 20",
+    "t4_daily_mv":     "SELECT Day, Client, Section, HttpStatus, Requests FROM tune.daily_requests FINAL WHERE Day = '2026-11-23' ORDER BY Requests DESC LIMIT 20",
 }
 
 

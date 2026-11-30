@@ -16,10 +16,11 @@ The figures come from synthetic logs ([test conditions](#test-conditions)).
 | A dashboard with the same conditions is opened again and again | [3](#3-the-query-condition-cache-helps-queries-that-repeat-a-condition) | Query condition cache (on by default) | 150 million rows → 11,516 rows (from the second run) |
 | Finding one row by a request ID or similar is slow | [4](#4-add-an-index-to-find-one-row-by-id) | Bloom filter index | 50 million rows → 459,000 rows |
 | Aggregating or filtering on attributes (`LogAttributes`) is slow | [5](#5-copy-frequently-used-attributes-into-columns) | Column computed at insert time | 2.5 s → 0.07 s |
-| After adding an index or column, filling the existing rows never finishes | [6](#6-fill-existing-rows-one-partition-at-a-time) | Run it per partition and watch `system.mutations` | None |
-| Heavy queries from some users slow down everyone else's searches | [7](#7-set-limits-per-user) | Settings profile | None |
-| Searches and ingestion compete for compute | [8](#8-separate-the-search-and-ingestion-services) | Add a read-only service | None |
-| Compute stays busy even with no searches | [9](#9-look-at-ingestion-and-merge-load) | Look at merges per table in `system.part_log` | None |
+| The same aggregation query runs every day or on a schedule | [6](#6-turn-aggregation-queries-you-run-repeatedly-into-an-mv) | Turn the query itself into a materialized view (MV) | 40.6 million rows → 240 rows |
+| After adding an index or column, filling the existing rows never finishes | [7](#7-fill-existing-rows-one-partition-at-a-time) | Run it per partition and watch `system.mutations` | None |
+| Heavy queries from some users slow down everyone else's searches | [8](#8-set-limits-per-user) | Settings profile | None |
+| Searches and ingestion compete for compute | [9](#9-separate-the-search-and-ingestion-services) | Add a read-only service | None |
+| Compute stays busy even with no searches | [10](#10-look-at-ingestion-and-merge-load) | Look at merges per table in `system.part_log` | None |
 
 Most of these fixes are added with `ALTER`, without rebuilding the table.
 The [appendix](#appendix-what-each-change-takes) lists what each change takes.
@@ -56,7 +57,7 @@ LIMIT 20;
 | `from_storage` | Data read from object storage (not in the cache) |
 | `from_cache` | Data read from the local cache |
 
-For a heavy query, `EXPLAIN indexes = 1` shows how far the primary key and the indexes cut the granules read.
+For a heavy query, `EXPLAIN indexes = 1` shows how far the primary key and the indexes cut the granules read (a granule is a block of 8,192 rows by default).
 
 ```sql
 EXPLAIN indexes = 1
@@ -136,7 +137,7 @@ For a column with many distinct values where each value appears in only a few gr
 
 ```sql
 ALTER TABLE gcl.gcl_logs_v1 ADD INDEX idx_insert_id InsertId TYPE bloom_filter(0.01) GRANULARITY 1;
--- Build the index for existing rows as well (per partition, as in 6)
+-- Build the index for existing rows as well (per partition, as in section 7)
 ALTER TABLE gcl.gcl_logs_v1 MATERIALIZE INDEX idx_insert_id IN PARTITION '2026-11-23';
 ```
 
@@ -152,7 +153,7 @@ Measure before deciding that it pays off.
 
 - An index does not help with values that have few distinct values and appear in every granule. In the test, a `set` index on `SeverityText = 'ERROR'` left the rows read at 50 million, because ERROR rows were in almost every granule. Use an MV for such counts ([query patterns, 6](10-query-patterns.md#6-use-a-materialized-view-for-aggregations-you-run-repeatedly)).
 - The documentation recommends text indexes first for string columns ([ClickStack - Performance tuning](https://clickhouse.com/docs/clickstack/managing/performance-tuning#when-to-add-skip-indexes)). L1 has a text index on `TraceId`. Building a text index takes a lot of memory, though. In the test, building a text index on `InsertId` afterwards for a 50-million-row part tried to use about 10 GiB and failed against the memory limit of the test service (6.76 GiB).
-- The projection holding only `_part_offset` read the least. The documentation does not yet recommend it for ClickStack-style workloads ([ClickStack - Lightweight projections](https://clickhouse.com/docs/clickstack/managing/performance-tuning#lightweight-projections), beta). If you use one, check search times on production-like data first.
+- In this table, the projection holding only `_part_offset` read the least. The documentation does not yet recommend it for ClickStack-style workloads ([ClickStack - Lightweight projections](https://clickhouse.com/docs/clickstack/managing/performance-tuning#lightweight-projections), beta). If you use one, check search times on production-like data first.
 
 ## 5. Copy frequently used attributes into columns
 
@@ -165,7 +166,7 @@ The documentation lists this as the first fix to consider when tuning ClickStack
 ALTER TABLE gcl.gcl_logs_v1
     ADD COLUMN HttpRoute LowCardinality(String) MATERIALIZED LogAttributes['http.route'],
     ADD COLUMN UserId String MATERIALIZED LogAttributes['user_id'];
--- Fill existing rows as well (per partition, as in 6)
+-- Fill existing rows as well (per partition, as in section 7)
 ALTER TABLE gcl.gcl_logs_v1 MATERIALIZE COLUMN HttpRoute IN PARTITION '2026-11-23';
 ```
 
@@ -193,12 +194,90 @@ GROUP BY key ORDER BY queries DESC LIMIT 20;
 - Use `LowCardinality(String)` for attributes with few distinct values. Give numeric attributes a numeric type, such as `toUInt16OrZero(LogAttributes['http.status_code'])`, so that range filters and `minmax` indexes work.
 - Each column adds ingestion CPU. In the test, three columns added about 0.46 CPU seconds per million rows ([query patterns, effect on ingestion](10-query-patterns.md#effect-on-ingestion)).
 
-## 6. Fill existing rows one partition at a time
+## 6. Turn aggregation queries you run repeatedly into an MV
+
+When the same aggregation query runs again and again, such as a daily count or a regular report, turn that query itself into an MV.
+The MV keeps the aggregated result in a table, so reading it only reads that table.
+To find candidates for an MV, change the `ORDER BY` of the query in section 1 to `runs DESC` (most runs first) and look at the aggregations that run most often.
+
+There are MVs that run on every INSERT ([query patterns, 6](10-query-patterns.md#6-use-a-materialized-view-for-aggregations-you-run-repeatedly)) and refreshable MVs that run on a schedule ([documentation](https://clickhouse.com/docs/concepts/features/materialized-views/refreshable-materialized-view)).
+
+| | MV that runs on every INSERT | Refreshable MV |
+|---|---|---|
+| When it runs | On every INSERT of the pipe | At a set time, such as `REFRESH EVERY 1 DAY` |
+| Freshness of the result | Almost immediate | Behind until the next run |
+| Effect on ingestion | Adds CPU and parts to every INSERT. When the MV throws, the batch does not reach L1 either | Runs apart from ingestion; a failure does not stop ingestion |
+| Changing the aggregation | Applies only to rows that arrive afterwards | Applies from the next run |
+| Suited to | Aggregations you want to see right away, such as dashboards | Daily or monthly aggregations and reports |
+
+For a daily aggregation whose result can wait until the next day, a refreshable MV is easier to run.
+The example below re-aggregates yesterday and the day before every day at 01:00 JST and appends the result.
+`Client` and `UrlPath` are the columns added in [query patterns, 5](10-query-patterns.md#5-compute-repeated-string-processing-at-insert-time).
+Without them, write the same expressions directly.
+
+```sql
+CREATE TABLE gcl.daily_requests
+(
+    Day Date,
+    Client LowCardinality(String),
+    Section LowCardinality(String),
+    HttpStatus UInt16,
+    Requests UInt64,
+    RefreshedAt DateTime
+)
+ENGINE = ReplacingMergeTree(RefreshedAt)
+PARTITION BY toYYYYMM(Day)
+ORDER BY (Day, Client, Section, HttpStatus);
+
+CREATE MATERIALIZED VIEW gcl.daily_requests_rmv
+REFRESH EVERY 1 DAY OFFSET 16 HOUR   -- 16:00 UTC (01:00 JST)
+APPEND TO gcl.daily_requests
+AS SELECT
+    toDate(Timestamp, 'Asia/Tokyo') AS Day,
+    Client,
+    splitByChar('/', UrlPath)[2] AS Section,
+    HttpStatus,
+    count() AS Requests,
+    now() AS RefreshedAt
+FROM gcl.gcl_logs_v1
+WHERE Timestamp >= toDateTime(toDate(now(), 'Asia/Tokyo') - 2, 'Asia/Tokyo')
+  AND Timestamp < toDateTime(toDate(now(), 'Asia/Tokyo'), 'Asia/Tokyo')
+  AND ServiceName = 'http_load_balancer/web-frontend'
+GROUP BY Day, Client, Section, HttpStatus;
+```
+
+```sql
+-- Reading it (FINAL collapses rows with the same key into one)
+SELECT Day, Client, Section, HttpStatus, Requests
+FROM gcl.daily_requests FINAL
+WHERE Day = '2026-11-23'
+ORDER BY Requests DESC LIMIT 20;
+```
+
+| How it is read (one day of load balancer logs) | Rows read | Data read | Time |
+|---|---|---|---|
+| Run the aggregation query as is | 40.6 million | 989 MiB | 2.66–2.83 s |
+| Read the refreshable MV's table with `FINAL` | 240 | 4.55 KiB | under 0.01 s |
+
+One refresh aggregating one day took 3.9 s.
+
+- `REFRESH EVERY 1 DAY` runs aligned to 00:00 UTC. Shift it with `OFFSET` to split days in JST.
+- Re-aggregating the day before picks up logs that arrived late. ReplacingMergeTree collapses rows with the same day and the same split columns (`Client`, `Section`, `HttpStatus`) into the one with the newest `RefreshedAt`.
+- It collapses them on merge, so read with `FINAL`. In the test, running the same refresh twice left 240 rows (double); with `FINAL` there were 120 rows and the total matched one run.
+- With SummingMergeTree, which adds counts up, every re-aggregation stacks the counts. An `APPEND` write is not atomic ([CREATE VIEW](https://clickhouse.com/docs/reference/statements/create/view#refreshable-materialized-view)), so the rows of a run that failed partway can remain. With ReplacingMergeTree, the next run's rows replace them.
+- The first refresh starts right after the MV is created (add `EMPTY` to wait for the next scheduled time). Fill past days with the same `SELECT` and fixed dates, as `INSERT INTO gcl.daily_requests SELECT …`.
+- Check the refreshable MV's state in `system.view_refreshes` (`status`, `last_success_time`, `next_refresh_time`, `exception`). `SYSTEM REFRESH VIEW gcl.daily_requests_rmv` runs it without waiting.
+
+When you want today's values right away, use an MV that runs on every INSERT.
+In that case, check [MV constraints and effect on ingestion in query patterns](10-query-patterns.md#mv-constraints) first.
+With either kind, an MV split by columns with many distinct values barely gets smaller than the source ([query patterns, 6](10-query-patterns.md#6-use-a-materialized-view-for-aggregations-you-run-repeatedly)).
+
+## 7. Fill existing rows one partition at a time
 
 `MATERIALIZE INDEX`, `MATERIALIZE COLUMN` and `MATERIALIZE PROJECTION` run in the background as mutations that rewrite existing parts.
 Run against the whole table at once, they hold compute and memory while large parts are rewritten.
 A failed mutation is retried again and again, and the mutations issued after it on the same table do not move.
-In the text index test in 4, the mutation failed against the memory limit, and the two mutations issued after it stopped too.
+In the text index test in section 4, the mutation failed against the memory limit, and the two mutations issued after it stopped too.
 
 Split the work by daily partition and start with the newest day.
 
@@ -225,7 +304,7 @@ KILL MUTATION WHERE database = 'gcl' AND table = 'gcl_logs_v1' AND mutation_id =
 An added index or column applies to newly ingested rows from the moment it is added.
 You can also limit the fill of existing rows to the period that searches use.
 
-## 7. Set limits per user
+## 8. Set limits per user
 
 When heavy queries from some users slow down other searches, set per-user limits with a settings profile ([CREATE SETTINGS PROFILE](https://clickhouse.com/docs/reference/statements/create/settings-profile)).
 This works when each client, such as Grafana or a BI tool, can have its own user.
@@ -244,7 +323,7 @@ GRANT SELECT ON gcl.* TO grafana_viewer;
 - Choose the values after looking at the current durations and memory in `system.query_log` (section 1).
 - For a read-only user, add `readonly = 1` to the profile.
 
-## 8. Separate the search and ingestion services
+## 9. Separate the search and ingestion services
 
 Ingestion and merges use compute all the time, so a burst of searches competes with them.
 ClickHouse Cloud lets you add a read-only service that shares the same data and send searches to it ([Warehouses](https://clickhouse.com/docs/products/cloud/features/infrastructure/warehouses), Scale and Enterprise plans).
@@ -255,10 +334,10 @@ ClickHouse Cloud lets you add a read-only service that shares the same data and 
 - ClickStack queries the service it was opened from in the Cloud console. Open ClickStack from the read-only service and searches run there. Dashboards, saved searches, alerts and sources belong to each service, though, so they have to be recreated ([Using ClickStack with read-only compute](https://clickhouse.com/docs/clickstack/self-configured/deployment/managed#additional-tasks)).
 
 Separating services does not change how much one query reads.
-Fix queries that do not skip data with sections 2–5 first.
+Fix queries that do not skip data with sections 2–6 first.
 The documentation says a single service usually absorbs both workloads below roughly 100 TB/month of stored data ([Isolating read and write workloads](https://clickhouse.com/docs/clickstack/self-configured/managing/isolating-read-write)).
 
-## 9. Look at ingestion and merge load
+## 10. Look at ingestion and merge load
 
 Ingestion and merges use compute even when nobody is searching.
 Each INSERT of the Pub/Sub pipe creates parts in L0, L1 and the aggregate tables, and these parts are merged in the background.
@@ -294,9 +373,9 @@ How to change the retention is in [operations](07-operations.md#changing-retenti
 | Add a column computed at insert time | `ADD COLUMN … MATERIALIZED` and `MATERIALIZE COLUMN` | No |
 | Add or drop an index | `ADD INDEX` and `MATERIALIZE INDEX`, `DROP INDEX` | No |
 | Add a projection | `ADD PROJECTION` and `MATERIALIZE PROJECTION` | No |
-| Add an aggregate table (MV) | [Operations, adding an L3](07-operations.md#adding-an-l3) | No |
+| Add an aggregate table (MV) | [Operations, adding an L3](07-operations.md#adding-an-l3), section 6 | No |
 | Change retention | `MODIFY TTL` ([operations](07-operations.md#changing-retention)) | No |
-| Settings profile, read-only service | Sections 7 and 8 | No |
+| Create a settings profile, add a read-only service | Sections 8 and 9 | No |
 | Change the sort key, partitioning or column types | [Operations appendix A3](07-operations.md#a3-changing-types-order-by-partition-by-or-engine-bluegreen) (Blue/Green) | Yes |
 
 ## Test conditions
@@ -304,23 +383,23 @@ How to change the retention is in [operations](07-operations.md#changing-retenti
 | Item | Value |
 |---|---|
 | ClickHouse Cloud | GCP asia-northeast1, 1 replica, autoscaling, 26.8.1 |
-| Data for 2 and 3 | The same synthetic logs as [query patterns](10-query-patterns.md#test-conditions) (`tune.logs`, 150 million rows over 2026-11-22..24) |
-| Data for 4 and 6 | A copy of one day (2026-11-23) of `tune.logs` (`tune.logs_d`, 50 million rows) |
+| Data for 2, 3 and 6 | The same synthetic logs as [query patterns](10-query-patterns.md#test-conditions) (`tune.logs`, 150 million rows over 2026-11-22..24) |
+| Data for 4 and 7 | A copy of one day (2026-11-23) of `tune.logs` (`tune.logs_d`, 50 million rows) |
 | Data for 5 | 20 million synthetic rows with 12 attributes each, in two tables that differ only in the Map format (`tune.attrs_basic`, `tune.attrs_buckets`). Both merged into one part before measuring |
 | Runs | 3 each. All except section 3 ran with `use_query_condition_cache = 0` |
 | Data read and time | `read_rows`, `read_bytes` and `query_duration_ms` in `system.query_log` |
 
-Synthetic logs have shorter strings than production logs, and the data was cached during the test, so the times come out shorter than in production.
+Synthetic logs have shorter strings than production logs, and runs after the first of the three were served from the cache, so the times come out shorter than in production.
 Compare the data read and the before/after ratio.
 
 The SQL is in `verify/advanced_tuning/` and the benchmark script is `verify/query_patterns/bench.py`.
 Create `tune.logs` first with the [query patterns test](10-query-patterns.md#test-conditions).
-INSERTs, `OPTIMIZE` and mutations take longer than the ~30 s that `tools/chq.py` waits and keep running on the service.
+INSERTs, `OPTIMIZE` and mutations take longer than the ~30 s that `tools/chq.py` (which runs SQL through the ClickHouse Cloud Query API) waits and keep running on the service.
 Run one statement at a time and check in `system.processes` and `system.mutations` that it finished before the next.
 
 ```bash
-# After running the SQL in verify/advanced_tuning/ (10, 20, 30, 40) one statement at a time, as above
-python3 verify/query_patterns/bench.py --service <id> t1_ t2_ t3_
+# After running the SQL in verify/advanced_tuning/ (10 to 50) one statement at a time, as above
+python3 verify/query_patterns/bench.py --service <id> t1_ t2_ t3_ t4_
 ```
 
 When you are done, remove the data with `DROP DATABASE tune`.

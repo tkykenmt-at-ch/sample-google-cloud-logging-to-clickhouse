@@ -104,6 +104,7 @@ The same documents are also on the [docs site](https://tkykenmt-at-ch.github.io/
 | `verify/completeness.sh` | Reconciles every published message ID with L0 and L1 |
 | `verify/query_patterns/` | Synthetic log generator and benchmark used for the [query patterns](docs/en/10-query-patterns.md) |
 | `verify/advanced_tuning/` | Tables and index SQL used for [tuning in operation](docs/en/11-advanced-tuning.md) |
+| `verify/partitioning/` | Tables, load and benchmark scripts used for the partition granularity test in the [findings](docs/en/09-findings.md) |
 | `docs/files/cost_estimate.en.csv` | Spreadsheet template for the cost estimate (Japanese: `cost_estimate.csv`); also downloadable from the docs site |
 | `verify/checks.sql` | Periodic checks: latency, stuck batches, duplicates, late arrivals, parser health, backlog, pipe inserts, part counts |
 | `tools/chq.py` | Runs SQL files one statement at a time through `clickhousectl cloud service query` |

@@ -21,6 +21,7 @@ The configuration and the reasons behind it are in [Design](01-design.md); deplo
 | ClickPipes insert wait | 5 s (`streaming_max_insert_wait_ms` default) | In testing the pipe inserted 212 rows on average every 7.7 s, creating a part in four tables per insert. With little volume and too many parts, raise it (logs then take longer to appear; effect not tested) |
 | L0 retention | 7 days | Ingest delay + switch and backfill + reconciliation and rollback, plus margin |
 | L1 retention | 400 days | Retention requirements per log kind and privacy rules |
+| L1 partitions | Daily (`toDate(Timestamp)`) | From the retention and the daily volume ("Choosing the partition key" in [Design](01-design.md)) |
 | Body full-text index | `ngrams(2)` | `splitByNonAlpha` if there are no Japanese logs |
 | Attribute Map serialization | `with_buckets` for merged parts, default split threshold (32 keys on average) | Measure the average keys per row; lower the threshold only if it is well above 32 and single-key filters are common |
 | L2 (typed tables) | None | Only for requirements that match "When to build an L2" in [Design](01-design.md) |

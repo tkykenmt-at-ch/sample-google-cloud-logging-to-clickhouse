@@ -388,6 +388,52 @@ An L2 also reads L0, so it repeats the condition (`sql/examples/l2_audit_events_
 - For different retention per log kind (long for audit logs, short for application logs), split tables or use row-level TTL.
 - By default one inserted block can touch at most 100 partitions; beyond that the INSERT fails ([max_partitions_per_insert_block](https://clickhouse.com/docs/reference/settings/session-settings/max-partitions)). MV1 keeps `Timestamp` within 30 days before and 1 day after the publish time, so a pipe batch stays far below that limit ("One insert spans too many partitions" in [troubleshooting](08-troubleshooting.md)).
 
+**Choosing the partition key**
+
+Choose the L1 partition granularity from the retention period and the daily log volume. L1 in this guide is partitioned by day (`toDate(Timestamp)`). Partitioning is a way to manage data, not a way to make queries faster (docs: [Choosing a partitioning key](https://clickhouse.com/docs/best-practices/choosing-a-partitioning-key)). The granularity changes the following:
+
+- Merges run only inside one partition. Finer partitions leave more parts after merges have settled.
+- With `ttl_only_drop_parts = 1`, expired rows go away one part at a time, once every row in the part has expired (docs: [ClickStack TTL](https://clickhouse.com/docs/use-cases/observability/clickstack/ttl)). Coarser partitions keep expired rows longer.
+- Rebuilding past days (`REPLACE PARTITION`) and filling existing rows (mutations with `IN PARTITION`) work one partition at a time.
+
+| | Daily | Weekly | Monthly |
+|---|---|---|---|
+| `PARTITION BY` | `toDate(Timestamp)` | `toMonday(Timestamp)` | `toYYYYMM(Timestamp)` |
+| Partitions at 400 days of retention | About 400 | About 58 | About 14 |
+| How long expired rows can stay | Up to about 1 day | Up to about 1 week | Up to about 1 month |
+| Unit of a rebuild and of `IN PARTITION` | 1 day | 1 week | 1 month |
+
+The time expired rows can stay is for a part that holds rows from the whole span of its partition.
+
+Three tables holding the same rows under the three partition keys were compared (ClickHouse Cloud 26.8.1). They are small: about 125,000 rows (about 5 MiB) a day for 400 days. Conditions and figures are in "Partition granularity" in the [findings](09-findings.md). (verified)
+
+- Active parts about 30 minutes after the load: 503 daily, 155 weekly, 55 monthly. Merges cannot bring the number of parts below the number of partitions (370, 53, 13).
+- Aggregations over a time range, full-text search and an ID lookup without a time filter read about the same number of rows in about the same time.
+- The query that takes the latest 200 rows in sort-key order (the shape the ClickStack search screen issues) read more as more parts were selected. Over 365 days: about 0.61 s daily (16.08 million rows), about 0.24 s weekly (5.66 million rows), about 0.06 s monthly (1.37 million rows). Over 1 day there was no difference.
+- Expired rows still stored right after the load: about 70,000 rows of the cutoff day for daily, and about 1.17 million rows across 11 days for monthly.
+- `MATERIALIZE INDEX` on the newest partition rewrote 1 part daily (125,000 rows) and 6 parts monthly (3.875 million rows).
+
+The official guideline is daily partitions for retention in days or weeks and monthly partitions for retention in months or years (docs: [Manage data with TTL](https://clickhouse.com/docs/guides/developer/ttl)). 400 days falls on the monthly side of that guideline; this guide stays daily for these reasons:
+
+- Daily partitions for 400 days are about 400 partitions, inside the official guideline (fewer than 100 to 1,000 distinct values of the partitioning key) (docs: [Choosing a partitioning key](https://clickhouse.com/docs/best-practices/choosing-a-partitioning-key)).
+- In the main L1 of the test environment, partitions of days of about 250 MiB held 2 to 6 parts at 8 to 30 days old (3.7 on average) and 2 to 5 parts at 31 to 68 days old (3.2 on average). (verified) At that ratio, 400 days is about 1,300 to 1,500 parts, below `max_parts_in_total` (10,000) (estimate). Partitions older than 68 days were not observed at this volume.
+- Appendix A2 of [Operations](07-operations.md) rebuilds one day from L0 (kept 7 days) and swaps it in with `REPLACE PARTITION`. With weekly or monthly partitions, the whole span of the partition has to be in L0 still, so L0 would have to be kept longer than the partition span.
+- Existing rows can be filled one day at a time ("7. Fill existing rows one partition at a time" in [tuning in operation](11-advanced-tuning.md)).
+- Expired rows are gone in about a day.
+
+Consider another granularity in these cases:
+
+| Situation | Partition by | Why |
+|---|---|---|
+| Retention of 3 years or more, so daily partitions exceed 1,000 | Week or month | Beyond the official guideline (1,095 partitions in 3 years) |
+| Small daily volume, often searched over long ranges | Week or month | Merges do not cross partitions, so daily partitions leave a small part for every day (3.5 MiB on average in the test). The latest-N query reads more as more parts are selected |
+| Large daily volume (tens of GiB or more) | Stay daily | The unit of a rebuild and of a mutation grows (30 GiB a day is about 900 GiB a month). A merged part has a size limit (150 GiB by default, docs: [max_bytes_to_merge_at_max_space_in_pool](https://clickhouse.com/docs/reference/settings/merge-tree-settings/max-bytes#max_bytes_to_merge_at_max_space_in_pool)), so coarser partitions cannot bring the number of parts below the partition size divided by 150 GiB. Weekly and monthly partitions were not tested at this volume |
+| Expired rows must not remain | Stay daily | If you go coarser, shorten the TTL by the span of a partition |
+
+- Do not go finer than a day. Hourly partitions are 9,600 partitions in 400 days, close to `max_parts_in_total` (10,000) even at one part per partition.
+- The aggregate tables are small, so monthly partitions fit them (the "Aggregate table partitions" row in [Planning](02-planning.md)).
+- `PARTITION BY` cannot be changed afterwards; changing it means switching to a new table (appendix A3 of [Operations](07-operations.md)). Check 15 in `verify/checks.sql` and the SQL template of appendix A2 (`sql/runbooks/02_rebuild_partition.sql`) assume daily partitions, so rewrite them as well.
+
 **Japanese search**
 
 ClickStack turns the words in the search box into `hasAllTokens(lower(Body), lower('word'))` and uses the text index on `lower(Body)`.

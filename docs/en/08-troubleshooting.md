@@ -119,5 +119,5 @@ Part limits are counted per table.
 
 - Check 8 shows partitions and parts per table.
 - The service-wide part count includes system tables (`system.query_log` and others). When a system table's structure changes, the old one is kept under a numbered name (`query_log_11` and so on), so system tables can outnumber user tables. They do not count toward user tables' limits.
-- For L1, which keeps daily partitions for 400 days, `max_parts_in_total` applies first. It assumes older partitions merge down to a few parts: 25 parts left in each partition reach 10,000 in 400 days.
+- For L1, which keeps daily partitions for 400 days, `max_parts_in_total` applies first. It assumes older partitions merge down to a few parts: 25 parts left in each partition reach 10,000 in 400 days. Coarser partitions also lower the minimum number of parts ("Choosing the partition key" in [Design](01-design.md)).
 - Check 15 shows L1 parts per partition by partition age. Check the older partitions and the table total (`table_parts`) regularly.

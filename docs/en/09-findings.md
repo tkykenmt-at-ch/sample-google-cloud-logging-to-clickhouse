@@ -369,7 +369,88 @@ ClickPipes workload identity (Private Preview) was tested in the test environmen
 | In the browser (steps 5 and 7 of [Setup in the browser](05-setup-console.md)) | Choosing "Workload identity" under "Authentication method" showed the service account to grant. After granting the custom role with "Grant access" in IAM, the connection check and the topic list passed. Running about 30 seconds after creation; the 3,800 synthetic messages sent after creation arrived in L0 and L1 with no loss |
 | `clickhousectl` | 0.4.2 (2026-09-03) requires a key file and cannot create workload identity pipes. 0.5.0 (2026-10-22) added support (not tested here) |
 
+## Partition granularity (2026-12-01)
+
+To back "Choosing the partition key" in [Design](01-design.md), three tables with the same columns and indexes as L1 and a different `PARTITION BY` were compared. The tables hold a small daily volume.
+
+| Item | Value |
+|---|---|
+| ClickHouse Cloud | GCP asia-northeast1, 1 replica, autoscaling, 26.8.1 |
+| Tables | `tune.part_day` (`toDate(Timestamp)`), `tune.part_week` (`toMonday(Timestamp)`), `tune.part_month` (`toYYYYMM(Timestamp)`). Sort key, 400-day TTL, `ttl_only_drop_parts = 1` and the six text indexes are the same as L1 |
+| Data | One day of synthetic logs (50 million rows, 6 services) with the timestamps stretched 400 times to cover 2025-09-27..2026-10-31. About 125,000 rows (about 5 MiB) per day |
+| Load | 8 `INSERT ... SELECT` statements per table, each 6.25 million rows covering 50 days. `max_insert_threads = 4` |
+| Queries | 3 runs each; times are the median. `use_query_condition_cache = 0` |
+| Amount read and time | `read_rows`, `query_duration_ms`, `memory_usage` and `ProfileEvents['SelectedParts']` in `system.query_log` |
+
+State about 30 minutes after the load:
+
+| Item | Daily | Weekly | Monthly |
+|---|---|---|---|
+| Partitions | 370 | 53 | 13 |
+| Active parts | 503 | 155 | 55 |
+| Parts per partition (average, maximum) | 1.36, 3 | 2.92, 5 | 4.23, 7 |
+| Part size (average) | 3.54 MiB | 11.49 MiB | 33.26 MiB |
+| Rows | 46,250,000 | 46,250,000 | 47,352,128 |
+| Size | 1.74 GiB | 1.74 GiB | 1.79 GiB |
+| Expired rows still stored (right after the load) | 71,844 (1 day) | 71,844 (1 day) | 1,173,972 (11 days, the oldest from 2025-10-01) |
+| Time per INSERT (average) | 15.0 s | 11.8 s | 11.8 s |
+| INSERT memory (peak) | 3.32 GiB | 2.70 GiB | 2.69 GiB |
+
+- Each INSERT spans 50 days, so the load is close to a backfill. The difference under continuous ingest from a pipe was not measured.
+- Regular merges ran only on the monthly table: 6 merges, 18.4 million rows, 57.6 seconds in total. The part counts of the daily and weekly tables are from before any regular merge ran.
+- Rows before 2025-10-27 were already past the TTL when they were inserted. Parts in which every row had expired were dropped within seconds of the INSERT (`merge_reason = 'TTLDropMerge'` in `system.part_log`, 0 rows): 40 times for daily, 12 for weekly, 6 for monthly.
+- What the daily and weekly tables kept are rows of the cutoff day (2025-10-27). That day is a Monday, the first day of a weekly partition. How many days the weekly table keeps when the cutoff falls in the middle of a week was not tested.
+- The October 2025 partition of the monthly table kept 2 inserted parts (1,030,336 and 696,792 rows), each holding both expired and unexpired rows. They are expected to be dropped when their last rows expire, on 2026-12-04 and 2026-12-05 (not tested).
+
+Query results, in the order daily, weekly, monthly:
+
+| Query | Range | Selected parts | Time (ms) | Rows read |
+|---|---|---|---|---|
+| ERROR count per day | 1 day | 1, 1, 1 | 19, 11, 10 | 125,000, 131,793, 131,793 |
+| | 30 days | 45, 14, 6 | 83, 76, 68 | 3,750,000, 3,758,719, 3,752,120 |
+| | 365 days | 495, 154, 53 | 843, 719, 808 | 45,625,000, 45,625,472, 45,625,000 |
+| Latest 200 rows of one service | 1 day | 1, 1, 1 | 11, 10, 9 | 20,624, 26,018, 26,018 |
+| | 30 days | 45, 14, 6 | 49, 23, 17 | 925,880, 326,992, 123,785 |
+| | 365 days | 495, 154, 53 | 614, 235, 62 | 16,078,576, 5,657,425, 1,370,459 |
+| Count of `hasAllTokens(lower(Body), 'timeout')` | 1 day | 1, 1, 1 | 18, 16, 11 | 125,000, 131,793, 131,793 |
+| | 30 days | 45, 14, 6 | 76, 59, 65 | 3,276,307, 3,590,182, 3,553,890 |
+| | 365 days | 495, 154, 53 | 861, 596, 654 | 41,817,337, 43,934,037, 44,459,387 |
+| `InsertId` match (no time filter) | All | 503, 155, 55 | 1,263, 1,417, 1,259 | 46,250,000, 46,250,000, 47,352,128 |
+
+- For the aggregation, the full-text search and the `InsertId` match, rows read and time hardly changed with the granularity.
+- The latest-200 query reads from every selected part. Over 365 days it read 32,482, 36,737 and 25,858 rows per selected part. Memory was 88.6 MiB, 40.8 MiB and 21.1 MiB over 30 days, and 1.26 GiB, 453.5 MiB and 134.8 MiB over 365 days. This is the query the ClickStack search screen sends ("2. Sort the latest N rows by the sort key" in [tuning in operation](11-advanced-tuning.md)).
+- At 125,000 rows per day, a 5-minute bucket of the sort key holds about 434 rows, less than one granule. Tables with a larger daily volume were not measured.
+- Synthetic logs have shorter strings than production logs, so the times come out shorter than in production. Compare the amounts read and the ratios between granularities.
+
+`MATERIALIZE INDEX ... IN PARTITION` on the newest partition. A mutation runs per part, so the times and memory are per part.
+
+| Table | Partition | Rows and parts | Bloom filter (`InsertId`) | Text index (`lower(Body)`) |
+|---|---|---|---|---|
+| Daily | `2026-10-31` | 125,000 rows, 1 part | 433 ms, 81.81 MiB | 2,304 ms, 81.56 MiB |
+| Weekly | `2026-10-26` | 750,000 rows, 3 parts | 1,041 to 2,682 ms, 112.47 to 216.61 MiB | 2,983 to 4,999 ms, 112.40 to 216.49 MiB |
+| Monthly | `202610` | 3,875,000 rows, 6 parts | 6,708 to 10,177 ms, 219.76 to 258.24 MiB | 3,649 to 5,123 ms, 220.70 to 305.12 MiB |
+
+The 6 parts of the monthly partition ran at the same time.
+
+Parts per partition in the main L1 of the test environment (daily partitions, real logs), counted from `system.parts` on 2026-12-01:
+
+| Partitions | Count | Parts (minimum, average, maximum) | Size per day (average) |
+|---|---|---|---|
+| 0 to 1 day old | 2 | 8, 10.5, 13 | 212 MiB |
+| 2 to 7 days old | 6 | 4, 6.3, 9 | 231 MiB |
+| 8 to 30 days old | 23 | 2, 3.7, 6 | 265 MiB |
+| 31 to 68 days old, 100 MiB to 1 GiB per day | 30 | 2, 3.2, 5 | 242 MiB |
+| 31 days or older, 1 GiB or more per day | 8 | 3, 3.5, 4 | 10.6 GiB |
+
+- 44 partitions older than 30 days with less than 1 MiB per day are left out of the table.
+- There are no partitions older than 68 days at about 250 MiB per day yet.
+- The per-minute aggregate table has 113 partitions and 177 parts, 7.27 MiB in total. Partitions 2 days old or older have 1 or 2 parts.
+
+The SQL and the script used are in `verify/partitioning/`. The source synthetic logs (`tune.logs`) are created with `verify/query_patterns/10_gen_logs.sql`.
+
 ## Not tested
 
 - Replicas needed at tens of MB/s
 - Real logs from sources other than GKE (such as Cloud Run request logs); synthetic logs were used instead
+- Weekly and monthly partitions on tables with a large daily volume (tens of GiB or more)
+- How merges settle in weekly and monthly partitions under continuous ingest

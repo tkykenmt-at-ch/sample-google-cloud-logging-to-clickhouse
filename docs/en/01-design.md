@@ -430,6 +430,24 @@ Consider another granularity in these cases:
 | Large daily volume (tens of GiB or more) | Stay daily | The unit of a rebuild and of a mutation grows (30 GiB a day is about 900 GiB a month). A merged part has a size limit (150 GiB by default, docs: [max_bytes_to_merge_at_max_space_in_pool](https://clickhouse.com/docs/reference/settings/merge-tree-settings/max-bytes#max_bytes_to_merge_at_max_space_in_pool)), so coarser partitions cannot bring the number of parts below the partition size divided by 150 GiB. Weekly and monthly partitions were not tested at this volume |
 | Expired rows must not remain | Stay daily | If you go coarser, shorten the TTL by the span of a partition |
 
+Before the PoC, assume a daily on-disk volume and estimate the granularity from it.
+
+1. Work out the daily on-disk volume: the daily volume divided by an assumed compression ratio, as in step 3 of "A rough estimate before the PoC" in [Estimating cost](03-cost.md).
+2. Divide 150 GiB by that volume. The result is the number of days after which one partition reaches the size limit of a merged part (150 GiB by default). A partition that spans more days than this does not lower the number of parts.
+3. Estimate the number of parts. The lower bound per partition is the partition size divided by 150 GiB, rounded up. More parts than that remain in practice (2 to 6 in a partition of about 250 MiB a day in the main L1 of the test environment). How many more remain at a large volume was not tested, so allow several times the lower bound. Multiply by the number of partitions within the retention and check that the result is well below `max_parts_in_total` (10,000).
+
+| Daily on-disk volume | Days until a partition reaches 150 GiB | Reading |
+|---|---|---|
+| 1.5 GiB | About 100 | Even a monthly partition stays below the limit |
+| 15 GiB | About 10 | A weekly partition stays below the limit; a monthly one exceeds it |
+| 150 GiB | 1 | A daily partition reaches the limit. Going coarser does not lower the number of parts |
+
+(estimate)
+
+This number of days is where going coarser stops lowering the number of parts. It is not a recommendation to go that coarse: the unit of a rebuild and of a mutation, and the L0 retention, are decided separately as in the table above.
+
+The compression ratio depends on the log mix, so an estimate that is off by a factor of two moves this number of days by the same factor. Near a boundary, choose daily. With a retention under 1,000 days, daily partitions cause little trouble whichever way the volume turns out. If the volume is larger than estimated, coarser partitions only make the unit of a rebuild larger. If it is smaller, daily partitions stay at a few parts for each day (about 1,300 to 1,500 parts in 400 days in the estimate above). Once production volume flows in the PoC, measure the daily on-disk volume and the number of parts (check 15 in `verify/checks.sql`), and if the granularity has to change, switch tables before production.
+
 - Do not go finer than a day. Hourly partitions are 9,600 partitions in 400 days, close to `max_parts_in_total` (10,000) even at one part per partition.
 - The aggregate tables are small, so monthly partitions fit them (the "Aggregate table partitions" row in [Planning](02-planning.md)).
 - `PARTITION BY` cannot be changed afterwards; changing it means switching to a new table (appendix A3 of [Operations](07-operations.md)). Check 15 in `verify/checks.sql` and the SQL template of appendix A2 (`sql/runbooks/02_rebuild_partition.sql`) assume daily partitions, so rewrite them as well.

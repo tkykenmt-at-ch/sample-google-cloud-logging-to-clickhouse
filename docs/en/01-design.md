@@ -223,6 +223,12 @@ Treat ClickHouse as a copy for analysis alongside other logs.
 - The pipe inserts about every 5 seconds. Publish to stored took about 3 s at the median and about 5 s at p99. (verified)
 - Size and number of replicas come from the ingest rate in "Estimating size" in [Planning](02-planning.md). The default is one replica of the smallest size (XS). (docs; values for your volume are PoC)
 
+**Cloud Storage route (optional)**
+
+- High-volume logs that need not arrive within seconds can be ingested through a Cloud Storage sink and an object storage ClickPipe. Those logs incur no Pub/Sub publish or delivery charge; instead they incur Cloud Storage storage and operation charges ([pricing](https://cloud.google.com/storage/pricing)) and the compute of one more pipe. An object storage ClickPipe has no charge for the amount ingested ([ClickPipes billing](https://clickhouse.com/docs/products/cloud/reference/billing/clickpipes/clickpipes-for-streaming-and-object-storage)). (docs)
+- Cloud Logging writes files to Cloud Storage once an hour, so these logs arrive later. In testing, rows arrived about 10 minutes to 1 hour 10 minutes after the entry's timestamp. (verified)
+- Rows read from Cloud Storage enter L0 through a dedicated table and MV, and from L0 on they flow as rows from Pub/Sub do. The procedure is "Moving a subset of logs to a Cloud Storage route, and back" in [Operations](07-operations.md). (verified)
+
 **Authentication and network**
 
 - ClickPipes authenticates with a service account key file or with workload identity (Beta, [GCP workload identity](https://clickhouse.com/docs/integrations/clickpipes/security/gcp-workload-identity)). With workload identity, permissions go to the Google service account ClickPipes manages for the service and no key is created (`clickpipes_auth`). (verified) Either way, grant the official least-privilege role ([Pub/Sub IAM permissions](https://clickhouse.com/docs/integrations/clickpipes/pubsub/auth)) at the project level (`terraform/gcp.tf`); with a key, assign owners for key storage and rotation.

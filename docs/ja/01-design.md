@@ -276,6 +276,19 @@ ClickHouse は、他のログと合わせて分析するための写しとして
   既定は最小の大きさ（XS）が 1 つです。
   （公式資料、量に応じた値は PoC で確認）
 
+**Cloud Storage を経由する経路（任意）**
+
+- 量が多く、数秒で届く必要のないログは、Cloud Storage へのシンクとオブジェクトストレージの ClickPipe で取り込めます。
+  そのログには Pub/Sub の公開と配信の料金がかからず、代わりに Cloud Storage の保存と操作の料金（[料金](https://cloud.google.com/storage/pricing)）と、パイプを 1 本増やす分のコンピュートの料金がかかります。
+  オブジェクトストレージの ClickPipe には、取り込んだ量に応じた料金がかかりません（[ClickPipes の料金](https://clickhouse.com/docs/products/cloud/reference/billing/clickpipes/clickpipes-for-streaming-and-object-storage)）。
+  （公式資料）
+- Cloud Logging は Cloud Storage へ 1 時間ごとにファイルを書くので、ログが届くまでに時間がかかります。
+  検証では、ログの時刻の約 10 分後から 1 時間 10 分後でした。
+  （確認済み）
+- Cloud Storage から読んだ行は、専用のテーブルと MV を通って L0 に入り、L0 から先は Pub/Sub から届いた行と同じように流れます。
+  手順は [運用](07-operations.md) の「一部のログを Cloud Storage 経由に移す、Pub/Sub 経由に戻す」にあります。
+  （確認済み）
+
 **認証とネットワーク**
 
 - ClickPipes の認証は、サービスアカウントの鍵ファイルか、Workload Identity（Beta、[GCP Workload Identity](https://clickhouse.com/docs/integrations/clickpipes/security/gcp-workload-identity)）です。

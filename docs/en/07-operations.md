@@ -50,10 +50,12 @@ ClickPipes notifications (email, console, Slack) are sent when a pipe has failur
 | Change pipe settings that cannot be edited after creation | Appendix A4 | `sql/runbooks/04_pipe_swap.sql` | No (run in parallel) |
 | Move from an existing pipeline without `_publish_time` | Appendix A5 | `sql/runbooks/06_migrate_legacy_pipeline.sql` | No (run in parallel) |
 | Also load logs stored in Cloud Logging before the sink existed | Backfilling existing logs (optional) | `sql/runbooks/10_backfill_from_gcs.sql` | No |
+| Move high-volume logs that need not arrive within seconds to a Cloud Storage route, and back | Moving a subset of logs to a Cloud Storage route, and back (optional) | `sql/runbooks/11_move_subset_to_gcs_route.sql` | No |
 
 Many procedures use a boundary time T.
 T is a `_publish_time` (Pub/Sub publish time) a few minutes after the work starts.
 Old and new MVs split the rows before and from T, so nothing is missed or ingested twice at the boundary.
+Only "Moving a subset of logs to a Cloud Storage route, and back" sets T on the LogEntry `timestamp`, and splits the rows with the sink filters and an MV.
 
 ## What "no downtime" means
 
@@ -182,7 +184,7 @@ Those three old resources carry `create_before_destroy`, so the key stays until 
 
 4. Watch the pipe state and L0 ingestion for a few minutes, then delete the old service account's key and role binding.
 
-`clickhousectl` creates workload identity pipes from 0.5.0 (not tested here; 0.4.2 could not).
+`clickhousectl` creates workload identity pipes from 0.5.0 (0.6.1 created them for Pub/Sub and object storage in testing; 0.4.2 could not).
 
 ## Changing retention
 
@@ -246,6 +248,145 @@ Cautions:
 - **Around the sink's start**, copied entries overlap with what the sink delivered. For that range only, skip LogEntry identities already in L0 (Step 4 of the runbook). L0, not L1, because noise rows never reach L1. Without it, a local test duplicated 319 rows in L1 and grew the noise counts by 81.
 - **Logs older than the L0 TTL** are written to L0 and the MVs run, but the TTL drop removes those parts right after (Cloud 26.6: 0.1 s after the insert; clickhouse local 26.7: within 3 s; the MV target got every row). L0 therefore cannot rebuild the backfilled range: keep the Cloud Storage files until the backfill is verified and re-insert from them instead.
 - Backfilled rows have an empty `MessageId` and `PublishTime` = `receiveTimestamp` (as in appendix A5).
+
+## Moving a subset of logs to a Cloud Storage route, and back (optional)
+
+The Pub/Sub route delivers logs within seconds, but its publish and delivery charges grow with volume ([Estimating cost](03-cost.md)).
+High-volume logs that need not arrive within seconds (firewall logs, for example) can move to a route made of a Cloud Storage sink and an object storage ClickPipe.
+Cloud Logging writes to Cloud Storage in hourly files, so logs take longer to arrive on this route.
+In testing, each hour's files were written 7 to 10 minutes into the next hour, and rows arrived about 10 minutes to 1 hour 10 minutes after the log's timestamp.
+The documentation says entries typically appear within 2 to 3 hours ([Logs routed to Cloud Storage](https://cloud.google.com/logging/docs/export/storage)).
+
+This section moves the chosen logs (filter F below) to the Cloud Storage route from a boundary time T, and back to Pub/Sub from a boundary time T2.
+Unlike the other procedures, T and T2 are values of the LogEntry `timestamp`.
+Sink filters can only test fields of the LogEntry, and both routes must split the rows by the same rule.
+
+```mermaid
+flowchart LR
+  LR["Log Router"]
+  S1["Pub/Sub sink<br/>excludes F from T"]
+  S2["Cloud Storage sink<br/>passes only F"]
+  TP["Pub/Sub topic"]
+  B["Bucket<br/>hourly files"]
+  CP1["ClickPipe<br/>Pub/Sub"]
+  CP2["ClickPipe<br/>object storage"]
+  GL["gcl_gcs_landing_v1<br/>line and file path"]
+  GMV(["gcl_gcs_landing_v1_mv<br/>only timestamp >= T"])
+  L0["gcl_landing_v1<br/>L0"]
+  LR --> S1 --> TP --> CP1 --> L0
+  LR --> S2 --> B --> CP2 --> GL --> GMV --> L0
+```
+
+Rows read from Cloud Storage go through a dedicated table, `gcl_gcs_landing_v1`, and an MV into L0.
+From L0 on, MV1, the noise MV and the rollup MV run exactly as for rows from Pub/Sub.
+Logs before T also reach the Cloud Storage files, but the MV does not pass them to L0.
+The SQL is in `sql/runbooks/11_move_subset_to_gcs_route.sql`.
+
+### Preparing the route
+
+1. Create a Cloud Storage bucket in the same region as the ClickHouse Cloud service. Add a lifecycle rule that deletes objects after the time you want to keep the files (3 days in testing).
+2. Create a Pub/Sub topic and subscription for notifications, and set an `OBJECT_FINALIZE` notification on the bucket. The object storage ClickPipe uses them to run in unordered mode ([docs](https://clickhouse.com/docs/integrations/clickpipes/object-storage/google-cloud-storage/unordered-mode)). The default mode assumes files are added in lexicographical order of their names. Cloud Logging writes one folder per log name and puts late entries into append files (`An`) named for an earlier hour, which does not fit that assumption (whether the default mode misses files was not tested). `gcloud storage buckets notifications create` also grants the Cloud Storage service agent permission to publish to the topic ([docs](https://cloud.google.com/sdk/gcloud/reference/storage/buckets/notifications/create)).
+3. Create a Cloud Storage sink with filter F, and grant `roles/storage.objectCreator` on the bucket to the sink's `writerIdentity`.
+4. Grant the ClickPipes service account `roles/storage.objectViewer` on the bucket, and `roles/pubsub.subscriber` and `roles/pubsub.viewer` on the notification subscription ([docs](https://clickhouse.com/docs/integrations/clickpipes/object-storage/google-cloud-storage/overview)). With workload identity, this account is the `principal` of "Switching from a key to workload identity". Testing used workload identity (key file authentication was not tested).
+5. Wait until the first file is written to the bucket. A continuous pipe cannot be created on an empty bucket (it fails with `No objects found in the bucket.`). In testing, the first files were written about an hour after the sink was created (7 minutes into the next hour). The documentation says a new sink can take several hours to start routing to Cloud Storage ([Configure sinks](https://cloud.google.com/logging/docs/export/configure_export_v2)).
+
+```bash
+# 1. Bucket. lifecycle.json: {"rule":[{"action":{"type":"Delete"},"condition":{"age":3}}]}
+gcloud storage buckets create gs://<bucket> --project=<project> --location=asia-northeast1 \
+  --uniform-bucket-level-access --public-access-prevention
+gcloud storage buckets update gs://<bucket> --lifecycle-file=lifecycle.json
+
+# 2. Notification topic, subscription, and bucket notification
+gcloud pubsub topics create <notify-topic> --project=<project>
+gcloud pubsub subscriptions create <notify-sub> --topic=<notify-topic> --project=<project> --ack-deadline=60
+gcloud storage buckets notifications create gs://<bucket> \
+  --topic=projects/<project>/topics/<notify-topic> --event-types=OBJECT_FINALIZE --payload-format=json
+
+# 3. Cloud Storage sink with filter F, and its writer identity
+gcloud logging sinks create <gcs-sink> storage.googleapis.com/<bucket> --project=<project> \
+  --log-filter='logName="projects/<project>/logs/compute.googleapis.com%2Ffirewall"'
+gcloud logging sinks describe <gcs-sink> --project=<project> --format='value(writerIdentity)'
+gcloud storage buckets add-iam-policy-binding gs://<bucket> \
+  --member=<writerIdentity> --role=roles/storage.objectCreator
+
+# 4. ClickPipes service account
+gcloud storage buckets add-iam-policy-binding gs://<bucket> \
+  --member=serviceAccount:<principal> --role=roles/storage.objectViewer
+gcloud pubsub subscriptions add-iam-policy-binding <notify-sub> --project=<project> \
+  --member=serviceAccount:<principal> --role=roles/pubsub.subscriber
+gcloud pubsub subscriptions add-iam-policy-binding <notify-sub> --project=<project> \
+  --member=serviceAccount:<principal> --role=roles/pubsub.viewer
+```
+
+### Moving to the Cloud Storage route
+
+1. Choose the boundary time T. T is a LogEntry `timestamp`, 15 minutes or more after the time you add the exclusion in step 4. Finish steps 2 and 3 before T as well.
+2. With Steps 1 and 2 of `sql/runbooks/11_move_subset_to_gcs_route.sql`, create the table for Cloud Storage and the MV that passes only logs from T into L0. The pipe uses the MVs as they are when it is created, so create them first.
+3. Create the object storage ClickPipe and check that its state becomes Running. Make it continuous with the notification subscription (unordered mode), and skip the initial load. Use format CSV with the delimiter `\x01`, so the whole line goes into the `_raw_message` column.
+4. 15 minutes or more before T, add the exclusion `F AND timestamp >= "T"` to the Pub/Sub sink. The Cloud Storage sink keeps writing logs before T too, but the MV does not pass them to L0.
+5. Once the hourly file that contains T has been loaded, check with Step 4 of the runbook. Before T there are only rows from Pub/Sub, from T only rows from Cloud Storage, and the per-minute counts equal those of Cloud Logging.
+
+```bash
+# 3. Continuous object storage ClickPipe (unordered mode, no initial load)
+clickhousectl cloud clickpipe create object-storage <service id> \
+  --name <pipe name> --storage-type gcs \
+  --source-url "https://storage.googleapis.com/<bucket>/**/*.json" \
+  --format CSV --delimiter $'\x01' --compression none \
+  --auth SERVICE_ACCOUNT_WORKLOAD_IDENTITY \
+  --continuous --queue-url projects/<project>/subscriptions/<notify-sub> --skip-initial-load \
+  --database gcl --table gcl_gcs_landing_v1 \
+  --column "_raw_message:String" --column "_source_path:String" \
+  --field-mapping '{"sourceField":"c1","destinationField":"_raw_message"}' \
+  --field-mapping '{"sourceField":"_path","destinationField":"_source_path"}' \
+  --replicas 1 --cpu-millicores 125 --memory-gb 0.5 --object-storage-concurrency 1 --json
+
+# 4. Exclusion on the Pub/Sub sink, 15 minutes or more before T
+#    <T>: RFC 3339, for example 2026-12-07T13:30:00Z
+gcloud logging sinks update <pubsub-sink> --project=<project> \
+  --add-exclusion='name=moved-to-gcs,filter=logName="projects/<project>/logs/compute.googleapis.com%2Ffirewall" AND timestamp >= "<T>"'
+```
+
+### Moving back to Pub/Sub
+
+1. Choose the boundary time T2. T2 is also a LogEntry `timestamp`, 15 minutes or more after the time of step 2.
+2. Change the Cloud Storage sink's filter to `F AND timestamp < "T2"`, then the exclusion on the Pub/Sub sink to `F AND timestamp >= "T" AND timestamp < "T2"`, one right after the other.
+3. Once the hourly file that contains T2 has been loaded, check with Step 5 of the runbook. From T up to T2 there are only rows from Cloud Storage, and from T2 only rows from Pub/Sub.
+4. When the Cloud Storage route is no longer needed, delete the Cloud Storage sink, then remove the exclusion from the Pub/Sub sink right after. Doing only one of the two changes what happens to late entries whose `timestamp` is from T up to T2: with the sink deleted alone they reach neither route, and with the exclusion removed alone they reach both.
+5. Delete the pipe, the MV and the table (Step 6 of the runbook), the bucket notification, the notification topic and subscription, and the bucket.
+
+```bash
+# 2. Bound both sinks at T2 (<T>, <T2>: RFC 3339, for example 2026-12-07T13:55:00Z)
+gcloud logging sinks update <gcs-sink> --project=<project> \
+  --log-filter='logName="projects/<project>/logs/compute.googleapis.com%2Ffirewall" AND timestamp < "<T2>"'
+gcloud logging sinks update <pubsub-sink> --project=<project> \
+  --update-exclusion='name=moved-to-gcs,filter=logName="projects/<project>/logs/compute.googleapis.com%2Ffirewall" AND timestamp >= "<T>" AND timestamp < "<T2>"'
+
+# 4. Remove the Cloud Storage route
+gcloud logging sinks delete <gcs-sink> --project=<project>
+gcloud logging sinks update <pubsub-sink> --project=<project> --remove-exclusions=moved-to-gcs
+```
+
+Results in testing ([Findings](09-findings.md), "Moving a subset of logs between routes"):
+
+- Over 62 minutes spanning T and T2, the L1 rows of the moved logs (10,856) matched the Cloud Logging entries (10,856) one for one. There were no duplicates and no minute with a different count.
+- The 5,922 rows before T all came through Pub/Sub, the 3,822 rows from T up to T2 all through Cloud Storage, and the 1,112 rows from T2 all through Pub/Sub. No row was on the wrong side of a boundary.
+- The hourly files for the hour that contains T held every entry of that hour before T2 (9,744), although the sink filter was changed during the hour. The MV passed the 3,822 from T into L0.
+- Files were written 7 to 10 minutes into the next hour, and the pipe loaded them 13 to 31 seconds later.
+- The per-minute rollup equalled the L1 row counts (70 minutes, 16,718 rows). Logs that stayed on the Pub/Sub route kept arriving at 62 rows per minute.
+- Creating a sink or changing its filter took 5 min 32 s to 6 min 45 s to apply to every entry. Until then, some entries were handled by the previous configuration. This is why T and T2 are set 15 minutes or more ahead.
+- In the clean-up (step 4), the Cloud Storage sink was deleted and the exclusion removed about 2 seconds apart. Over the 34 minutes around it, the L1 rows of the subset (6,374) all matched the Cloud Logging entries (6,374), with no duplicates. No late entry with a timestamp from T up to T2 arrived.
+
+Cautions:
+
+- **The pipe uses the MVs as they are when it is created (or resumed).** An object storage pipe writes to a copy of the tables and MVs and then moves partitions. After creating or changing an MV, stop and resume the pipe.
+- **The table for Cloud Storage is a staging area** and keeps one day. Look at L0 or L1 when investigating.
+- **Change sinks 15 minutes or more before T and T2.** The documentation says a change to a sink can take a few minutes to apply ([Configure sinks](https://cloud.google.com/logging/docs/export/configure_export_v2)). With a boundary right after the change, logs around it reach both routes or neither.
+- **An exclusion on the Pub/Sub sink applies to every subscriber of that topic.** If something else reads the same topic, the moved logs stop arriving there too.
+- **Files whose notifications are already waiting are loaded even when the initial load is skipped.** In testing, two files written before the pipe was created were loaded about a minute after its creation. Their logs were before T, so the MV did not pass them to L0.
+- **Late entries** are routed by their `timestamp` on both routes. On Cloud Storage they go into append files (`An`) named for the earlier hour. No append file was written in testing, so how long to wait before removing the Cloud Storage route was not checked.
+- The MV has a single boundary, T. Adding more logs to the moved set later, or moving a second time, was not tested.
+- Rows from Cloud Storage have an empty `MessageId` and `PublishTime` = `receiveTimestamp` (as in appendix A5).
+- With `clickhousectl` 0.6.1, the pipe could not be created with `--managed-table false`. Without that option, an existing table can be the destination.
 
 ## Appendix: rebuilding and switching L0 and L1 (recovery)
 

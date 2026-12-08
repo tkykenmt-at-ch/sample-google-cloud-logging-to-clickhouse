@@ -51,10 +51,12 @@ ClickPipes の通知（メール、コンソール、Slack）は、パイプの�
 | パイプの設定を変える（作成後に変えられないもの） | 付録 A4 | `sql/runbooks/04_pipe_swap.sql` | 不要（並走） |
 | `_publish_time` を持たない既存の取り込みから移る | 付録 A5 | `sql/runbooks/06_migrate_legacy_pipeline.sql` | 不要（並走） |
 | シンクを作る前に Cloud Logging に保存されていたログも入れる | 既存ログのバックフィル（任意） | `sql/runbooks/10_backfill_from_gcs.sql` | 不要 |
+| 量が多く、数秒で届く必要のないログを Cloud Storage 経由に移す。Pub/Sub 経由に戻す | 一部のログを Cloud Storage 経由に移す、Pub/Sub 経由に戻す（任意） | `sql/runbooks/11_move_subset_to_gcs_route.sql` | 不要 |
 
 多くの手順で「境界時刻 T」を使います。
 T は `_publish_time`（Pub/Sub の公開時刻）で決め、作業時刻の数分先にします。
 T より前と T 以降を新旧の MV で分担するので、境界では取りこぼしも二重取り込みも起きません。
+「一部のログを Cloud Storage 経由に移す、Pub/Sub 経由に戻す」だけは、T を LogEntry の `timestamp` で決め、シンクのフィルタと MV で分担します。
 
 ## 「無停止」の定義
 
@@ -202,7 +204,7 @@ ClickPipes がサービスごとに管理する Google のサービスアカウ�
 
 4. 数分間、パイプの状態と L0 への取り込みを確かめてから、古いサービスアカウントの鍵とロールの付与を削除する。
 
-`clickhousectl` は 0.5.0 から Workload Identity のパイプを作れます（本書では未検証。0.4.2 では作れませんでした）。
+`clickhousectl` は 0.5.0 から Workload Identity のパイプを作れます（0.6.1 で Pub/Sub とオブジェクトストレージのパイプを作れることを確かめました。0.4.2 では作れませんでした）。
 
 ## 保持期間を変える
 
@@ -281,6 +283,229 @@ gcloud logging operations describe <operation id> --location=global --project=<p
   そのため、バックフィルした範囲の作り直しに L0 は使えない。
   確認が済むまで Cloud Storage のファイルを残し、作り直すときはそこから入れ直す。
 - 取り込んだ行の `MessageId` は空、`PublishTime` は `receiveTimestamp` になる（付録 A5 と同じ扱い）。
+
+## 一部のログを Cloud Storage 経由に移す、Pub/Sub 経由に戻す（任意）
+
+Pub/Sub を経由する経路はログを数秒で届けますが、公開と配信の料金が量に比例します（[費用の見積もり](03-cost.md)）。
+量が多く、数秒で届く必要のないログ（ファイアウォールのログなど）は、Cloud Storage へのシンクとオブジェクトストレージの ClickPipe で取り込む経路に移せます。
+Cloud Logging は Cloud Storage へ 1 時間ごとにファイルを書くので、この経路ではログが届くまでに時間がかかります。
+検証では、各時間帯のファイルが次の時間の 7〜10 分に書かれ、行はログの時刻の約 10 分後から 1 時間 10 分後に届きました。
+公式資料では、通常 2〜3 時間以内に現れるとされています（[Cloud Storage に転送されたログ](https://cloud.google.com/logging/docs/export/storage)）。
+
+この節では、対象のログ（以下、フィルタ F）を境界時刻 T から Cloud Storage 経由に移す手順と、境界時刻 T2 から Pub/Sub 経由に戻す手順を示します。
+ほかの手順と違い、T と T2 は LogEntry の `timestamp` で決めます。
+シンクのフィルタが判定できるのは LogEntry のフィールドだけで、両方の経路が同じ基準で行を分担する必要があるためです。
+
+```mermaid
+flowchart LR
+  LR["Log Router"]
+  S1["Pub/Sub へのシンク<br/>F かつ T 以降を除外"]
+  S2["Cloud Storage へのシンク<br/>F だけを通す"]
+  TP["Pub/Sub トピック"]
+  B["バケット<br/>1 時間ごとのファイル"]
+  CP1["ClickPipe<br/>Pub/Sub"]
+  CP2["ClickPipe<br/>オブジェクトストレージ"]
+  GL["gcl_gcs_landing_v1<br/>行とファイルのパス"]
+  GMV(["gcl_gcs_landing_v1_mv<br/>timestamp が T 以降だけ"])
+  L0["gcl_landing_v1<br/>L0"]
+  LR --> S1 --> TP --> CP1 --> L0
+  LR --> S2 --> B --> CP2 --> GL --> GMV --> L0
+```
+
+Cloud Storage から読んだ行は、専用のテーブル `gcl_gcs_landing_v1` と MV を通って L0 に入ります。
+L0 から先の MV1、ノイズの集計、分単位の集計は、Pub/Sub から届いた行と同じように動きます。
+T より前のログは Cloud Storage のファイルにも入りますが、MV が L0 に通しません。
+SQL は `sql/runbooks/11_move_subset_to_gcs_route.sql` です。
+
+T と T2 での分担を、T を 13:30、T2 を 13:55 とした例で示します。
+横軸は LogEntry の `timestamp` です。
+どの時刻のログも、L0 に届く経路は片方だけで、もう片方ではシンクか MV が止めます。
+「シンクの変更」の帯は、左端がシンクを変更する時刻で、右端が境界です。
+
+```mermaid
+---
+displayMode: compact
+config:
+  themeCSS: ".sectionTitle, .grid .tick text, .taskTextOutsideRight, .taskTextOutsideLeft { fill: var(--md-default-fg-color, #333); } .vert { stroke: var(--md-default-fg-color, navy); }"
+  gantt:
+    useWidth: 680
+    leftPadding: 150
+    rightPadding: 30
+    fontSize: 14
+    sectionFontSize: 14
+    barHeight: 28
+    barGap: 8
+---
+gantt
+  dateFormat HH:mm
+  axisFormat %H:%M
+  tickInterval 20minute
+  section 境界
+  %% #58; is a colon. A colon in a task name ends the name.
+  T 13#58;30 :milestone, t1, 13:30, 0m
+  T2 13#58;55 :milestone, t2, 13:55, 0m
+  T :vert, v1, 13:30, 0m
+  T2 :vert, v2, 13:55, 0m
+  section シンクの変更
+  15 分以上 :active, c1, 13:10, 13:30
+  15 分以上 :active, c2, 13:35, 13:55
+  section Pub/Sub 経由
+  L0 に届く :p1, 13:05, 13:30
+  シンクが除外する :done, p2, 13:30, 13:55
+  L0 に届く :p3, 13:55, 14:15
+  section Cloud Storage 経由
+  MV が通さない :done, g1, 13:05, 13:30
+  L0 に届く :g2, 13:30, 13:55
+  シンクが通さない :done, g3, 13:55, 14:15
+```
+
+### 経路を用意する
+
+1. ClickHouse Cloud のサービスと同じリージョンに Cloud Storage のバケットを作る。
+   ファイルを残す期間に合わせて、オブジェクトを削除するライフサイクルを付ける（検証では 3 日）。
+2. 通知用の Pub/Sub トピックとサブスクリプションを作り、バケットに `OBJECT_FINALIZE` の通知を設定する。
+   オブジェクトストレージの ClickPipe を順不同モードで動かすために使う（[順不同モード](https://clickhouse.com/docs/integrations/clickpipes/object-storage/google-cloud-storage/unordered-mode)）。
+   既定のモードは、ファイルが名前の辞書式順序で追加されることを前提にしている。
+   Cloud Logging はログの名前ごとのフォルダに書き、遅れて届いたログを前の時間帯の名前の追記ファイル（`An`）に書くので、この前提に合わない（既定のモードでの取りこぼしは試していない）。
+   `gcloud storage buckets notifications create` は、Cloud Storage のサービスエージェントにトピックへ公開する権限も付ける（[公式資料](https://cloud.google.com/sdk/gcloud/reference/storage/buckets/notifications/create)）。
+3. フィルタ F で Cloud Storage へのシンクを作り、シンクの `writerIdentity` にバケットの `roles/storage.objectCreator` を付ける。
+4. ClickPipes のサービスアカウントに、バケットの `roles/storage.objectViewer` と、通知用のサブスクリプションの `roles/pubsub.subscriber`、`roles/pubsub.viewer` を付ける（[公式資料](https://clickhouse.com/docs/integrations/clickpipes/object-storage/google-cloud-storage/overview)）。
+   Workload Identity を使う場合、このアカウントは「鍵から Workload Identity へ切り替える」の `principal`。
+   検証は Workload Identity で行った（鍵ファイルでの認証は試していない）。
+5. 最初のファイルがバケットに書かれるまで待つ。
+   空のバケットには継続取り込みのパイプを作れない（`No objects found in the bucket.` で失敗する）。
+   検証では、シンクを作った約 1 時間後（次の時間の 7 分）に最初のファイルが書かれた。
+   公式資料では、新しいシンクが Cloud Storage へ送り始めるまでに数時間かかることがあるとされている（[シンクの構成](https://cloud.google.com/logging/docs/export/configure_export_v2)）。
+
+```bash
+# 1. Bucket. lifecycle.json: {"rule":[{"action":{"type":"Delete"},"condition":{"age":3}}]}
+gcloud storage buckets create gs://<bucket> --project=<project> --location=asia-northeast1 \
+  --uniform-bucket-level-access --public-access-prevention
+gcloud storage buckets update gs://<bucket> --lifecycle-file=lifecycle.json
+
+# 2. Notification topic, subscription, and bucket notification
+gcloud pubsub topics create <notify-topic> --project=<project>
+gcloud pubsub subscriptions create <notify-sub> --topic=<notify-topic> --project=<project> --ack-deadline=60
+gcloud storage buckets notifications create gs://<bucket> \
+  --topic=projects/<project>/topics/<notify-topic> --event-types=OBJECT_FINALIZE --payload-format=json
+
+# 3. Cloud Storage sink with filter F, and its writer identity
+gcloud logging sinks create <gcs-sink> storage.googleapis.com/<bucket> --project=<project> \
+  --log-filter='logName="projects/<project>/logs/compute.googleapis.com%2Ffirewall"'
+gcloud logging sinks describe <gcs-sink> --project=<project> --format='value(writerIdentity)'
+gcloud storage buckets add-iam-policy-binding gs://<bucket> \
+  --member=<writerIdentity> --role=roles/storage.objectCreator
+
+# 4. ClickPipes service account
+gcloud storage buckets add-iam-policy-binding gs://<bucket> \
+  --member=serviceAccount:<principal> --role=roles/storage.objectViewer
+gcloud pubsub subscriptions add-iam-policy-binding <notify-sub> --project=<project> \
+  --member=serviceAccount:<principal> --role=roles/pubsub.subscriber
+gcloud pubsub subscriptions add-iam-policy-binding <notify-sub> --project=<project> \
+  --member=serviceAccount:<principal> --role=roles/pubsub.viewer
+```
+
+### Cloud Storage 経由に移す
+
+1. 境界時刻 T を決める。
+   T は LogEntry の `timestamp` で、手順 4 で除外フィルタを足す時刻の 15 分以上先にする。
+   手順 2 と手順 3 も T までに済ませる。
+2. `sql/runbooks/11_move_subset_to_gcs_route.sql` の Step 1 と Step 2 で、Cloud Storage 用のテーブルと、T 以降のログだけを L0 に通す MV を作る。
+   パイプは作成した時点の MV を使うので、パイプより先に作る。
+3. オブジェクトストレージの ClickPipe を作り、state が Running になるのを確かめる。
+   継続取り込みにして通知用のサブスクリプションを指定し（順不同モード）、初期ロードは行わない（Skip initial load）。
+   形式は CSV、区切り文字は `\x01` にして、行全体を `_raw_message` 列に入れる。
+4. T の 15 分以上前に、Pub/Sub へのシンクに除外フィルタ `F AND timestamp >= "T"` を足す。
+   Cloud Storage へのシンクは T より前のログも書き続けるが、MV が L0 に通さない。
+5. T を含む時間帯のファイルが取り込まれたら、runbook の Step 4 で確かめる。
+   T より前は Pub/Sub 経由の行だけ、T 以降は Cloud Storage 経由の行だけになり、分ごとの件数が Cloud Logging と一致する。
+
+```bash
+# 3. Continuous object storage ClickPipe (unordered mode, no initial load)
+clickhousectl cloud clickpipe create object-storage <service id> \
+  --name <pipe name> --storage-type gcs \
+  --source-url "https://storage.googleapis.com/<bucket>/**/*.json" \
+  --format CSV --delimiter $'\x01' --compression none \
+  --auth SERVICE_ACCOUNT_WORKLOAD_IDENTITY \
+  --continuous --queue-url projects/<project>/subscriptions/<notify-sub> --skip-initial-load \
+  --database gcl --table gcl_gcs_landing_v1 \
+  --column "_raw_message:String" --column "_source_path:String" \
+  --field-mapping '{"sourceField":"c1","destinationField":"_raw_message"}' \
+  --field-mapping '{"sourceField":"_path","destinationField":"_source_path"}' \
+  --replicas 1 --cpu-millicores 125 --memory-gb 0.5 --object-storage-concurrency 1 --json
+
+# 4. Exclusion on the Pub/Sub sink, 15 minutes or more before T
+#    <T>: RFC 3339, for example 2026-12-07T13:30:00Z
+gcloud logging sinks update <pubsub-sink> --project=<project> \
+  --add-exclusion='name=moved-to-gcs,filter=logName="projects/<project>/logs/compute.googleapis.com%2Ffirewall" AND timestamp >= "<T>"'
+```
+
+### Pub/Sub 経由に戻す
+
+1. 境界時刻 T2 を決める。
+   T2 も LogEntry の `timestamp` で、手順 2 の時刻の 15 分以上先にする。
+2. Cloud Storage へのシンクのフィルタを `F AND timestamp < "T2"` に、Pub/Sub へのシンクの除外フィルタを `F AND timestamp >= "T" AND timestamp < "T2"` に、続けて変える。
+3. T2 を含む時間帯のファイルが取り込まれたら、runbook の Step 5 で確かめる。
+   T 以降 T2 より前は Cloud Storage 経由の行だけ、T2 以降は Pub/Sub 経由の行だけになる。
+4. Cloud Storage 経由の経路を使い終えたら、Cloud Storage へのシンクを削除し、続けて Pub/Sub へのシンクから除外フィルタを外す。
+   片方だけ行うと、`timestamp` が T 以降 T2 より前で、遅れて届いたログの扱いが変わる。
+   シンクだけを削除すると、そのログはどちらの経路にも入らない。
+   除外フィルタだけを外すと、両方の経路に入る。
+5. パイプ、MV とテーブル（runbook の Step 6）、バケットの通知、通知用のトピックとサブスクリプション、バケットを削除する。
+
+```bash
+# 2. Bound both sinks at T2 (<T>, <T2>: RFC 3339, for example 2026-12-07T13:55:00Z)
+gcloud logging sinks update <gcs-sink> --project=<project> \
+  --log-filter='logName="projects/<project>/logs/compute.googleapis.com%2Ffirewall" AND timestamp < "<T2>"'
+gcloud logging sinks update <pubsub-sink> --project=<project> \
+  --update-exclusion='name=moved-to-gcs,filter=logName="projects/<project>/logs/compute.googleapis.com%2Ffirewall" AND timestamp >= "<T>" AND timestamp < "<T2>"'
+
+# 4. Remove the Cloud Storage route
+gcloud logging sinks delete <gcs-sink> --project=<project>
+gcloud logging sinks update <pubsub-sink> --project=<project> --remove-exclusions=moved-to-gcs
+```
+
+検証の結果（[検証記録](09-findings.md) の「一部のログの経路の切り替え」）：
+
+- T と T2 をまたぐ 62 分間で、対象のログの L1 の行（10,856 行）は Cloud Logging のログ（10,856 件）とすべて一致した。
+  重複はなく、件数が違う分もなかった。
+- T より前の 5,922 行はすべて Pub/Sub 経由、T 以降 T2 より前の 3,822 行はすべて Cloud Storage 経由、T2 以降の 1,112 行はすべて Pub/Sub 経由だった。
+  境界の反対側に入った行はなかった。
+- T を含む時間帯のファイルには、時間の途中でシンクのフィルタを変えても、その時間帯の T2 より前のログがすべて入っていた（9,744 件）。
+  MV はそのうち T 以降の 3,822 件を L0 に通した。
+- ファイルは次の時間の 7〜10 分に書かれ、パイプはその 13〜31 秒後に取り込んだ。
+- 分単位の集計は L1 の行数と一致した（70 分間、16,718 行）。
+  経路を変えないログは、毎分 62 行のまま届いた。
+- シンクの作成やフィルタの変更がすべてのログに効くまでに、5 分 32 秒から 6 分 45 秒かかった。
+  その間は、一部のログが変更前の設定で扱われた。
+  T と T2 を 15 分以上先にするのはこのため。
+- 経路の片付け（手順 4）では、Cloud Storage へのシンクの削除と除外フィルタの解除を約 2 秒の間に続けて行った。
+  その前後の 34 分間で、対象のログの L1 の行（6,374 行）は Cloud Logging のログ（6,374 件）とすべて一致し、重複はなかった。
+  T 以降 T2 より前の時刻で、遅れて届いたログはなかった。
+
+注意点：
+
+- **パイプは、作成した時点（または再開した時点）の MV を使う。**
+  オブジェクトストレージのパイプは、テーブルと MV の写しに書いてからパーティションを移す。
+  MV を後から作ったり変えたりしたときは、パイプを停止して再開する。
+- **Cloud Storage 用のテーブルは一時的な置き場**で、1 日で消える。
+  調べるときは L0 か L1 を見る。
+- **シンクの変更は T と T2 の 15 分以上前に行う。**
+  公式資料では、シンクの変更が反映されるまで数分かかることがあるとされている（[シンクの構成](https://cloud.google.com/logging/docs/export/configure_export_v2)）。
+  境界が変更の直後にあると、境界の前後のログが両方の経路に入るか、どちらにも入らない。
+- **Pub/Sub へのシンクの除外フィルタは、そのトピックを読むすべての購読者に効く。**
+  同じトピックをほかの用途でも読んでいる場合は、対象のログがそちらにも届かなくなる。
+- **通知が溜まっていたファイルは、初期ロードを行わない設定でも取り込まれる。**
+  検証では、パイプを作る前に書かれた 2 つのファイルが、作成の約 1 分後に取り込まれた。
+  T より前のログなので、MV は L0 に通さなかった。
+- **遅れて届いたログ**は、どちらの経路でも `timestamp` で振り分けられる。
+  Cloud Storage では、前の時間帯の名前の追記ファイル（`An`）に書かれる。
+  検証では追記ファイルは書かれなかったので、Cloud Storage 経由の経路を片付けるまでに待つ時間は確かめていない。
+- MV の境界は T の 1 つだけ。
+  対象のログを後から増やす手順や、もう一度移す手順は試していない。
+- Cloud Storage 経由の行の `MessageId` は空、`PublishTime` は `receiveTimestamp` になる（付録 A5 と同じ扱い）。
+- `clickhousectl` 0.6.1 では、`--managed-table false` を付けるとパイプを作れなかった。
+  このオプションを付けなければ、既存のテーブルを宛先にできる。
 
 ## 付録：L0 と L1 の作り直しと切り替え（復旧用）
 

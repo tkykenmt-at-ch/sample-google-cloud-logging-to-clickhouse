@@ -367,7 +367,7 @@ ClickPipes workload identity (Private Preview) was tested in the test environmen
 | Switching from a key with Terraform (v3.37.0, with `create_before_destroy`) | Order: workload identity binding, pipe update, then removal of the old key, binding and service account (about 25 seconds). Across the three switches, all 4,800 messages sent arrived in L0. 400 redelivery duplicates in L0 and L1; distinct `MessageId`s in L1 matched at 4,800. `terraform destroy` removed 8 resources and left nothing |
 | Main pipe of the test environment | Switched with PATCH and stayed Running for 5 minutes. The old key and binding were deleted about 22 minutes later; ingestion continued |
 | In the browser (steps 5 and 7 of [Setup in the browser](05-setup-console.md)) | Choosing "Workload identity" under "Authentication method" showed the service account to grant. After granting the custom role with "Grant access" in IAM, the connection check and the topic list passed. Running about 30 seconds after creation; the 3,800 synthetic messages sent after creation arrived in L0 and L1 with no loss |
-| `clickhousectl` | 0.4.2 (2026-09-03) requires a key file and cannot create workload identity pipes. 0.5.0 (2026-10-22) added support (not tested here) |
+| `clickhousectl` | 0.4.2 (2026-09-03) requires a key file and cannot create workload identity pipes. 0.5.0 (2026-10-22) added support. 0.6.1 created workload identity pipes for Pub/Sub and object storage (2026-12-07) |
 
 ## Partition granularity (2026-12-01)
 
@@ -448,9 +448,68 @@ Parts per partition in the main L1 of the test environment (daily partitions, re
 
 The SQL and the script used are in `verify/partitioning/`. The source synthetic logs (`tune.logs`) are created with `verify/query_patterns/10_gen_logs.sql`.
 
+## Moving a subset of logs between routes (2026-12-07)
+
+The "Moving a subset of logs to a Cloud Storage route, and back" procedure in [Operations](07-operations.md) and `sql/runbooks/11_move_subset_to_gcs_route.sql` were tried on a test project and service (GCP Tokyo).
+The subset was the firewall logs (110 to 250 entries per minute), with T at 13:30:00 and T2 at 13:55:00.
+For comparison, logs that stayed on the Pub/Sub route (62 entries per minute) went through the same Pub/Sub sink.
+The destination was a database separate from the main pipeline, and the pipes used workload identity.
+All times are UTC.
+
+| Time | Action |
+|---|---|
+| 12:06:35 | Cloud Storage sink created with filter F |
+| 12:53:50 | Exclusion (F and `timestamp` from 13:30:00) added to the Pub/Sub sink, 36 minutes before T |
+| 13:07:45 to 13:07:47 | The two files for the 12:00 hour were written to the bucket |
+| 13:10:01 | Object storage ClickPipe created (unordered mode, no initial load, 1 replica, 0.125 vCPU, 0.5 GB) |
+| 13:30:00 | T |
+| 13:32:36 to 13:32:39 | The condition `timestamp` before 13:55:00 added to the Cloud Storage sink filter and to the exclusion, 22 minutes before T2 |
+| 13:55:00 | T2 |
+| 14:07:01 to 14:09:45 | The two files for the 13:00 hour were written, and loaded 13 and 31 seconds later |
+| 15:11:00 to 15:11:02 | Cloud Storage sink deleted, then the exclusion removed |
+
+| Item | Result |
+|---|---|
+| Comparison with Cloud Logging (13:00:00 to 14:02:00, by `insertId`) | 10,856 entries in Cloud Logging; 10,856 rows and 10,856 distinct `InsertId` values in L1. 0 rows only in L1, 0 minutes with a different count, 0 duplicates |
+| Rows by route | The 5,922 rows before T all through Pub/Sub, the 3,822 rows from T up to T2 all through Cloud Storage, the 1,112 rows from T2 all through Pub/Sub |
+| Rows on the wrong side of a boundary | 0 through Pub/Sub from T up to T2, 0 through Cloud Storage before T, 0 through Cloud Storage from T2 |
+| Files for the hour that contains T (the two 13:00 files) | 9,744 entries, equal to the 9,744 Cloud Logging entries from 13:00:00 to 13:54:59. The MV passed the 3,822 from T into L0 |
+| When files were written | 12:00 hour at 13:07:45 and 13:07:47; 13:00 hour at 14:07:01 and 14:09:45 |
+| Time until rows arrive | About 10 minutes to 1 hour 10 minutes after the entry's timestamp |
+| Per-minute rollup | Over the 70 minutes from 13:00 to 14:10 (all logs), 16,718 rows in L1 and a rollup total of 16,718. 0 minutes with a different count |
+| Logs that stayed on Pub/Sub | Kept arriving at 62 rows per minute |
+| Around the clean-up (14:50:00 to 15:24:00, by `insertId`) | 6,374 entries in Cloud Logging; 6,374 rows in L1, all through Pub/Sub. 0 rows only in L1, 0 minutes with a different count, 0 duplicates. The logs that stayed on Pub/Sub kept arriving at 62 rows per minute |
+| Between the two comparisons (14:02:00 to 14:50:00, by `insertId`) | 7,770 entries in Cloud Logging; 7,772 rows and 7,770 distinct `InsertId` values in L1. Two entries at 14:21 arrived twice through Pub/Sub, each with two different `MessageId` values, 49 minutes after the last sink change (13:32) |
+| Late entries and append files | The entries with a `timestamp` from T up to T2 stayed at 3,822, the last received at 13:55:05. By 15:25 neither a file for the 14:00 hour nor an append file (`An`) had been written |
+
+How long a new sink or a filter change takes to apply was measured by comparing the entries around each change with Cloud Logging by `insertId`.
+Rows 2 and 3 used a separate Pub/Sub sink and subscription created for the check.
+In every case, the entries that were not delivered fell in the first minutes after the change.
+
+| Change | Not delivered per minute (not delivered/total) | Last entry not delivered |
+|---|---|---|
+| Cloud Storage sink created (12:06:35) | 12:07 207/208, 12:08 187/210, 12:09 162/211, 12:10 89/202, 12:11 24/174, 12:12 3/183. 0 from 12:13 | About 5 min 32 s after creation |
+| Pub/Sub sink filter changed (12:47:35, to pass `timestamp` from 12:49:00 up to 13:04:00) | 12:49 158/186, 12:50 126/185, 12:51 65/175, 12:52 9/148, 12:53 2/151. 0 from 12:54 to 13:03 | About 5 min 41 s after the change |
+| Filter of the same sink changed (13:09:55, to pass `timestamp` from 13:11:00) | 13:11 210/217, 13:12 169/224, 13:13 108/245, 13:14 35/231, 13:15 12/223, 13:16 1/234. 0 from 13:17 to 14:09 | About 6 min 45 s after the change |
+
+- For row 2, the Cloud Monitoring metric `logging.googleapis.com/exports/log_entry_count` equalled the delivered count (2,298).
+- In the route change itself, the sinks were changed 36 minutes before T and 22 minutes before T2, so the boundaries were not affected.
+
+About the pipe and `clickhousectl`:
+
+- The first file of a new Cloud Storage sink was written about an hour after the sink was created (7 minutes into the next hour).
+- Creating a continuous pipe on an empty bucket failed with `BAD_REQUEST: No objects found in the bucket.`
+- The pipe created without the initial load loaded the two 12:00 files (8,513 rows) about a minute after it was created (13:11:13). Their notifications had been in the notification subscription since before the pipe was created (13:07). All entries were before T, and the MV passed 0 rows into L0.
+- The object storage pipe wrote to a copy of the destination table and its MVs, then moved partitions into the destination. A later change to an MV did not take effect until the pipe was stopped and resumed.
+- With `clickhousectl` 0.6.1, `--managed-table false` failed with `BAD_REQUEST: Table definition is required for ClickPipes managed tables`. With neither `--managed-table` nor `--table-definition-file`, and only `--column` (plus `--field-mapping` for object storage), it created a Pub/Sub pipe, a one-off object storage pipe and a continuous object storage pipe into existing tables. All used workload identity.
+
 ## Not tested
 
 - Replicas needed at tens of MB/s
 - Real logs from sources other than GKE (such as Cloud Run request logs); synthetic logs were used instead
 - Weekly and monthly partitions on tables with a large daily volume (tens of GiB or more)
 - How merges settle in weekly and monthly partitions under continuous ingest
+- Loading the files a Cloud Storage sink appends later (the `An` files), and how long to wait before removing the Cloud Storage route. No such file appeared in testing
+- Key-file authentication for the object storage ClickPipe
+- More than one subset moved, each with its own boundary times
+- Continuous ingest of the files Cloud Logging writes in the default (lexicographical) mode

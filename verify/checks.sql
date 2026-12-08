@@ -27,7 +27,8 @@ WHERE _publish_time BETWEEN now() - INTERVAL 1 DAY AND now() - INTERVAL 2 MINUTE
       WHERE PublishTime BETWEEN now() - INTERVAL 1 DAY AND now() AND Timestamp > now() - INTERVAL 8 DAY);
 
 -- 3. Duplicates: Pub/Sub redelivery (same MessageId) vs. the same LogEntry exported twice (the LogEntry
---    identity logName + insertId + timestamp, as in runbooks 06 and 10). Backfilled rows have no MessageId.
+--    identity logName + insertId + timestamp, as in runbooks 06 and 10). Rows that were backfilled or
+--    came through Cloud Storage (runbooks 10 and 11) have no MessageId.
 SELECT
     count() AS rows,
     countIf(MessageId != '') - uniqExactIf(MessageId, MessageId != '') AS dup_by_message_id,

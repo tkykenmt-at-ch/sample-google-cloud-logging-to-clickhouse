@@ -282,6 +282,48 @@ From L0 on, MV1, the noise MV and the rollup MV run exactly as for rows from Pub
 Logs before T also reach the Cloud Storage files, but the MV does not pass them to L0.
 The SQL is in `sql/runbooks/11_move_subset_to_gcs_route.sql`.
 
+The split at T and T2, with T at 13:30 and T2 at 13:55 as an example.
+The horizontal axis is the LogEntry `timestamp`.
+A log at any time reaches L0 through one route only; on the other route, a sink or the MV stops it.
+Each bar under "Sink change" starts when the sink is changed and ends at the boundary.
+
+```mermaid
+---
+displayMode: compact
+config:
+  themeCSS: ".sectionTitle, .grid .tick text, .taskTextOutsideRight, .taskTextOutsideLeft { fill: var(--md-default-fg-color, #333); } .vert { stroke: var(--md-default-fg-color, navy); }"
+  gantt:
+    useWidth: 680
+    leftPadding: 160
+    rightPadding: 30
+    fontSize: 14
+    sectionFontSize: 14
+    barHeight: 28
+    barGap: 8
+---
+gantt
+  dateFormat HH:mm
+  axisFormat %H:%M
+  tickInterval 20minute
+  section Boundary
+  %% #58; is a colon. A colon in a task name ends the name.
+  T 13#58;30 :milestone, t1, 13:30, 0m
+  T2 13#58;55 :milestone, t2, 13:55, 0m
+  T :vert, v1, 13:30, 0m
+  T2 :vert, v2, 13:55, 0m
+  section Sink change
+  15 min or more :active, c1, 13:10, 13:30
+  15 min or more :active, c2, 13:35, 13:55
+  section Pub/Sub route
+  Reaches L0 :p1, 13:05, 13:30
+  Sink excludes :done, p2, 13:30, 13:55
+  Reaches L0 :p3, 13:55, 14:15
+  section Cloud Storage route
+  MV does not pass :done, g1, 13:05, 13:30
+  Reaches L0 :g2, 13:30, 13:55
+  Sink does not pass :done, g3, 13:55, 14:15
+```
+
 ### Preparing the route
 
 1. Create a Cloud Storage bucket in the same region as the ClickHouse Cloud service. Add a lifecycle rule that deletes objects after the time you want to keep the files (3 days in testing).

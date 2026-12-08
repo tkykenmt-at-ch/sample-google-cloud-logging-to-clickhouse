@@ -317,6 +317,48 @@ L0 から先の MV1、ノイズの集計、分単位の集計は、Pub/Sub か�
 T より前のログは Cloud Storage のファイルにも入りますが、MV が L0 に通しません。
 SQL は `sql/runbooks/11_move_subset_to_gcs_route.sql` です。
 
+T と T2 での分担を、T を 13:30、T2 を 13:55 とした例で示します。
+横軸は LogEntry の `timestamp` です。
+どの時刻のログも、L0 に届く経路は片方だけで、もう片方ではシンクか MV が止めます。
+「シンクの変更」の帯は、左端がシンクを変更する時刻で、右端が境界です。
+
+```mermaid
+---
+displayMode: compact
+config:
+  themeCSS: ".sectionTitle, .grid .tick text, .taskTextOutsideRight, .taskTextOutsideLeft { fill: var(--md-default-fg-color, #333); } .vert { stroke: var(--md-default-fg-color, navy); }"
+  gantt:
+    useWidth: 680
+    leftPadding: 150
+    rightPadding: 30
+    fontSize: 14
+    sectionFontSize: 14
+    barHeight: 28
+    barGap: 8
+---
+gantt
+  dateFormat HH:mm
+  axisFormat %H:%M
+  tickInterval 20minute
+  section 境界
+  %% #58; is a colon. A colon in a task name ends the name.
+  T 13#58;30 :milestone, t1, 13:30, 0m
+  T2 13#58;55 :milestone, t2, 13:55, 0m
+  T :vert, v1, 13:30, 0m
+  T2 :vert, v2, 13:55, 0m
+  section シンクの変更
+  15 分以上 :active, c1, 13:10, 13:30
+  15 分以上 :active, c2, 13:35, 13:55
+  section Pub/Sub 経由
+  L0 に届く :p1, 13:05, 13:30
+  シンクが除外する :done, p2, 13:30, 13:55
+  L0 に届く :p3, 13:55, 14:15
+  section Cloud Storage 経由
+  MV が通さない :done, g1, 13:05, 13:30
+  L0 に届く :g2, 13:30, 13:55
+  シンクが通さない :done, g3, 13:55, 14:15
+```
+
 ### 経路を用意する
 
 1. ClickHouse Cloud のサービスと同じリージョンに Cloud Storage のバケットを作る。

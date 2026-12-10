@@ -8,3 +8,11 @@ clickhouse_service_id = "00000000-0000-0000-0000-000000000000"
 # topic_storage_regions    = ["asia-northeast1"]   # the region of the ClickHouse Cloud service
 # service_account_key_file = "clickpipes-key.json"
 # clickstack_connection_id = "<connection id from ClickStack Team Settings>"
+
+# Optional Cloud Storage route for high-volume logs that do not have to arrive within seconds
+# (docs/en/04-setup.md, "Adding the Cloud Storage route"). Apply, wait for the first file in the bucket
+# (about an hour), then set gcs_pipe_enabled = true and apply again.
+# gcs_route_filter    = "logName=\"projects/my-project/logs/requests\""
+# gcs_bucket_name     = "my-project-gcl-to-clickhouse"
+# gcs_bucket_location = "asia-northeast1"   # the region of the ClickHouse Cloud service
+# gcs_pipe_enabled    = true

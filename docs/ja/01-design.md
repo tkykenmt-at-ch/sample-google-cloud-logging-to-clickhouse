@@ -286,7 +286,8 @@ ClickHouse は、他のログと合わせて分析するための写しとして
   検証では、ログの時刻の約 10 分後から 1 時間 10 分後でした。
   （確認済み）
 - Cloud Storage から読んだ行は、専用のテーブルと MV を通って L0 に入り、L0 から先は Pub/Sub から届いた行と同じように流れます。
-  手順は [運用](07-operations.md) の「一部のログを Cloud Storage 経由に移す、Pub/Sub 経由に戻す」にあります。
+  導入のときからこの経路を使う場合は、Terraform の `gcs_route_filter` で作れます（[導入](04-setup.md) の手順 5）。
+  Pub/Sub 経由で届いているログを後から移す手順は、[運用](07-operations.md) の「一部のログを Cloud Storage 経由に移す、Pub/Sub 経由に戻す」にあります。
   （確認済み）
 
 **認証とネットワーク**

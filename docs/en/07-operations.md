@@ -257,6 +257,10 @@ Cloud Logging writes to Cloud Storage in hourly files, so logs take longer to ar
 In testing, each hour's files were written 7 to 10 minutes into the next hour, and rows arrived about 10 minutes to 1 hour 10 minutes after the log's timestamp.
 The documentation says entries typically appear within 2 to 3 hours ([Logs routed to Cloud Storage](https://cloud.google.com/logging/docs/export/storage)).
 
+For logs that use this route from the start, set `gcs_route_filter` in Terraform (step 5 of [Setup](04-setup.md)).
+The procedure in this section is for moving logs that already arrive through Pub/Sub, without a gap or a duplicate.
+The route created by Terraform and the route created by this procedure use the same table and MV names, so do not combine them in one database.
+
 This section moves the chosen logs (filter F below) to the Cloud Storage route from a boundary time T, and back to Pub/Sub from a boundary time T2.
 Unlike the other procedures, T and T2 are values of the LogEntry `timestamp`.
 Sink filters can only test fields of the LogEntry, and both routes must split the rows by the same rule.

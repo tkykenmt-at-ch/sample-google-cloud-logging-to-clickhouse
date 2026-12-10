@@ -503,6 +503,35 @@ About the pipe and `clickhousectl`:
 - The object storage pipe wrote to a copy of the destination table and its MVs, then moved partitions into the destination. A later change to an MV did not take effect until the pipe was stopped and resumed.
 - With `clickhousectl` 0.6.1, `--managed-table false` failed with `BAD_REQUEST: Table definition is required for ClickPipes managed tables`. With neither `--managed-table` nor `--table-definition-file`, and only `--column` (plus `--field-mapping` for object storage), it created a Pub/Sub pipe, a one-off object storage pipe and a continuous object storage pipe into existing tables. All used workload identity.
 
+## Building the Cloud Storage route (Terraform, 2026-12-10)
+
+A configuration with `gcs_route_filter` was applied to a new database on a service in the Tokyo region.
+The sink filter matched firewall logs and `stderr` logs, and `gcs_route_filter` matched the firewall logs.
+Authentication used a service account key.
+
+| Time (UTC) | What was done, what happened |
+|---|---|
+| 07:03:19 to 07:04:14 | First apply. 20 resources created |
+| 08:08:30 | Cloud Logging wrote the first files (the 07:00 hour) |
+| 08:09 | Second apply with `gcs_pipe_enabled = true`. The pipe was created and Running |
+| 08:10:32 | The pipe loaded the two files of the 07:00 hour (9,363 rows) |
+
+- The entry counts from 07:10 to 08:00 matched between Cloud Logging and L1.
+  The firewall logs had 8,718 entries, all through Cloud Storage.
+  The `stderr` logs had 13,241 entries, all through Pub/Sub.
+  No `InsertId` appeared twice.
+- The exclusion on the Pub/Sub sink was created together with the sink.
+  No firewall log arrived through Pub/Sub.
+- The notifications for the files of the 07:00 hour were in the notification subscription before the pipe existed.
+  The pipe, created without an initial load, loaded them about one minute after it was created.
+- With `scaling.replicas` on an object storage pipe, the sizing call after creation failed with `UNPROCESSABLE_CONTENT: replicas count is not supported for this source type` (provider 3.37).
+  The pipe itself was created but did not enter the Terraform state.
+  Without `scaling`, the pipe is created with 0.125 vCPU and 0.5 GiB.
+- Without `settings`, the API returned the default (`object_storage_concurrency = 2`), so every plan showed a change.
+  Applying that change failed with `BAD_REQUEST`.
+  Writing the default in `settings` removed the change.
+- An object storage pipe with Workload Identity was not tried from Terraform.
+
 ## Not tested
 
 - Replicas needed at tens of MB/s

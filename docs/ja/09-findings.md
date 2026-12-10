@@ -550,6 +550,35 @@ ClickPipes の Workload Identity（Private Preview）を、組織で有効にし
   `--managed-table` も `--table-definition-file` も付けず、`--column`（オブジェクトストレージでは `--field-mapping` も）だけを指定すると、既存のテーブルを宛先にして、Pub/Sub のパイプと、オブジェクトストレージの 1 回だけ取り込むパイプ、継続取り込みのパイプを作れた。
   認証はどれも Workload Identity。
 
+## Cloud Storage 経由の経路の構築（Terraform、2026-12-10）
+
+`gcs_route_filter` を指定した構成を、東京リージョンのサービスの新しいデータベースに適用した。
+シンクのフィルタはファイアウォールのログと `stderr` のログ、`gcs_route_filter` はファイアウォールのログ。
+認証はサービスアカウントの鍵。
+
+| 時刻（UTC） | 行ったこと、起きたこと |
+|---|---|
+| 07:03:19〜07:04:14 | 1 回目の適用。20 個のリソースを作成 |
+| 08:08:30 | Cloud Logging が最初のファイル（07:00 台）を書いた |
+| 08:09 | `gcs_pipe_enabled = true` にして 2 回目の適用。パイプが作られ、Running になった |
+| 08:10:32 | パイプが 07:00 台の 2 つのファイル（9,363 行）を取り込んだ |
+
+- 07:10 から 08:00 までのログの件数は、Cloud Logging と L1 で一致した。
+  ファイアウォールのログは 8,718 件で、すべて Cloud Storage 経由。
+  `stderr` のログは 13,241 件で、すべて Pub/Sub 経由。
+  `InsertId` の重複は 0。
+- Pub/Sub へのシンクの除外フィルタは、シンクと同時に作った。
+  ファイアウォールのログが Pub/Sub 経由で届いた行は 0。
+- 07:00 台のファイルの通知は、パイプを作る前から通知用のサブスクリプションにあった。
+  初期ロードなしのパイプが、作成の約 1 分後にこれらを取り込んだ。
+- オブジェクトストレージのパイプに `scaling.replicas` を指定すると、作成の後の大きさの設定が `UNPROCESSABLE_CONTENT: replicas count is not supported for this source type` で失敗した（プロバイダ 3.37）。
+  パイプ自体は作られていて、Terraform の state には入らなかった。
+  `scaling` を指定しなければ、0.125 vCPU、0.5 GiB で作られる。
+- `settings` を指定しないと、API が既定値（`object_storage_concurrency = 2`）を返すので、適用のたびに差分が出た。
+  この差分の適用は `BAD_REQUEST` で失敗した。
+  `settings` に既定値を書くと、差分は出なくなった。
+- Workload Identity でのオブジェクトストレージのパイプは、Terraform からは試していない。
+
 ## 未検証の項目
 
 - 数十 MB/s 級の流量でのパイプの必要なレプリカ数

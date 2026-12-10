@@ -248,6 +248,17 @@ SELECT
 The L0 row count roughly equals L1 plus the noise counts (minus a few seconds still on their way to L1).
 For the periodic checks, paste the queries of `verify/checks.sql` into the SQL console ("Daily checks" in [Operations](07-operations.md)).
 
+## Adding the Cloud Storage route (optional)
+
+There are no console steps for the route that ingests high-volume logs through Cloud Storage (step 5 of [Setup](04-setup.md)).
+Create it with `gcloud` and `clickhousectl`.
+The commands are in "Moving a subset of logs to a Cloud Storage route, and back" in [Operations](07-operations.md); to use the route from the start, change the following:
+
+- Create the table and MV from `sql/60_gcs_landing_v1.sql` instead of the runbook.
+  Its MV has no boundary condition and passes every line of the files to L0.
+- Make the exclusion on the Pub/Sub sink the filter of the chosen logs alone (no `timestamp` condition), and set it together with the Cloud Storage sink.
+- Skip the steps and checks that involve the boundary times T and T2.
+
 ## Removal
 
 Remove in reverse order:

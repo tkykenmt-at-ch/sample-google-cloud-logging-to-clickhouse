@@ -3,7 +3,8 @@
 # Generates synthetic LogEntry messages, loads them into L0 the way the ClickPipe does
 # (raw message + Pub/Sub virtual columns), and checks L1, the rollup (L3), the noise counts and
 # the optional L2 example (sql/examples/l2_audit_events_v1.sql) including its backfill from L0,
-# that the stuck-row check of verify/checks.sql ignores rows dropped by the noise rule, and that the
+# that the stuck-row check of verify/checks.sql ignores rows dropped by the noise rule, that rows loaded
+# through the Cloud Storage landing table (sql/60) reach L0, and that the
 # rollups keep projects apart (per-project totals match L1 and L0), with ProjectId taken from logName
 # even when resource.labels.project_id holds the project number, and the parent for organization and folder logs.
 # Usage: verify/local_e2e.sh [entries]    Needs: clickhouse (local), python3.
@@ -30,12 +31,16 @@ python3 loadgen/gen_logentry.py --out "$W/a.jsonl" --count "$N" --seed 1 --lease
 python3 loadgen/gen_logentry.py --out "$W/b.jsonl" --count "$N" --seed 2 >/dev/null
 NC=500  # copied from Cloud Storage by runbook 10: no message ID
 python3 loadgen/gen_logentry.py --out "$W/c.jsonl" --count "$NC" --seed 3 >/dev/null
+NG=300  # loaded by the object storage pipe of the Cloud Storage route (sql/60): whole line and file path
+python3 loadgen/gen_logentry.py --out "$W/d.jsonl" --count "$NG" --seed 4 >/dev/null
 
-for f in sql/10_landing_v1.sql sql/20_logs_v1.sql sql/30_logs_v1_mv.sql sql/40_rollup_1m_v1.sql sql/50_noise_rollup_v1.sql; do
+for f in sql/10_landing_v1.sql sql/20_logs_v1.sql sql/30_logs_v1_mv.sql sql/40_rollup_1m_v1.sql sql/50_noise_rollup_v1.sql sql/60_gcs_landing_v1.sql; do
   render "$f" "" | ch
 done
 load "$W/a.jsonl"
 load "$W/c.jsonl" noid
+ch -q "INSERT INTO gcl.gcl_gcs_landing_v1 (_raw_message, _source_path)
+       SELECT line, 'gs://bucket/app/2026/12/10/00:00:00_00:59:59_S0.json' FROM file('$W/d.jsonl', 'LineAsString')"
 # One insert whose timestamps fall on 150 dates (one in 2100, the others 0.5 to 149.5 days old). L1 is
 # partitioned by date and accepts at most 100 partitions per insert, so MV1 must replace the timestamps
 # outside its window (30 days before to 1 day after the publish time) with the publish time.
@@ -60,6 +65,7 @@ ch -q "
 WITH
   (SELECT count() FROM gcl.gcl_landing_v1) AS l0,
   (SELECT count() FROM gcl.gcl_logs_v1) AS l1,
+  (SELECT countIf(_message_id = '' AND toYear(_publish_time) > 2000) FROM gcl.gcl_landing_v1) AS l0_noid,
   (SELECT count() FROM gcl.gcl_landing_v1 WHERE position(_raw_message, 'io.k8s.coordination.v1.leases.update') > 0) AS lease_l0,
   (SELECT sum(Cnt) FROM gcl.gcl_noise_1m_v1 WHERE Rule = 'k8s-lease-update') AS lease_counted,
   (SELECT sum(Cnt) FROM gcl.gcl_logs_1m_v1) AS l3,
@@ -99,7 +105,7 @@ WITH
   (SELECT countIf(Timestamp = PublishTime AND mapContains(LogAttributes, 'entry.timestamp')) FROM gcl.gcl_logs_v1 WHERE ProjectId = 'window-test') AS ts_replaced,
   (SELECT countIf(Timestamp NOT BETWEEN PublishTime - INTERVAL 30 DAY AND PublishTime + INTERVAL 1 DAY) FROM gcl.gcl_logs_v1) AS ts_outside
 SELECT check, expected, actual, if(expected = actual, 'PASS', 'FAIL') AS result FROM (
-  SELECT 1 AS n, 'L0 rows = generated'    AS check, toUInt64($N * 2 + $NC + $NW) AS expected, l0 AS actual UNION ALL
+  SELECT 1 AS n, 'L0 rows = generated'    AS check, toUInt64($N * 2 + $NC + $NG + $NW) AS expected, l0 AS actual UNION ALL
   SELECT 2, 'L1 rows = L0 rows - noise',          l0 - lease_l0,       l1 UNION ALL
   SELECT 3, 'Noise counts = noise rows in L0',    lease_l0,            lease_counted UNION ALL
   SELECT 4, 'L3 rollup total = L1 rows',          l1,                  l3 UNION ALL
@@ -121,7 +127,8 @@ SELECT check, expected, actual, if(expected = actual, 'PASS', 'FAIL') AS result 
   SELECT 20, 'Backfill keeps rows without an ID', audit_l1_noid,                 audit_l2_noid UNION ALL
   SELECT 21, 'Huge key=value bodies are kept',    toUInt64(1),                   toUInt64(kv_flood > 0) UNION ALL
   SELECT 22, 'Timestamps outside window replaced', toUInt64(120),                ts_replaced UNION ALL
-  SELECT 23, 'No Timestamp outside the window',   toUInt64(0),                   ts_outside
+  SELECT 23, 'No Timestamp outside the window',   toUInt64(0),                   ts_outside UNION ALL
+  SELECT 24, 'Cloud Storage route rows reach L0', toUInt64($NC + $NG),           l0_noid
 )
 ORDER BY n
 FORMAT PrettyCompactMonoBlock"

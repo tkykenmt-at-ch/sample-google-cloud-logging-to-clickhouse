@@ -35,6 +35,52 @@ variable "clickpipes_service_account_id" {
   }
 }
 
+variable "gcs_bucket_force_destroy" {
+  description = "Let terraform destroy delete the bucket of the Cloud Storage route together with the log files still in it."
+  type        = bool
+  default     = false
+}
+
+variable "gcs_bucket_location" {
+  description = "Location of the bucket of the Cloud Storage route. Use the region of the ClickHouse Cloud service (e.g. asia-northeast1). Required with gcs_route_filter."
+  type        = string
+  default     = null
+}
+
+variable "gcs_bucket_name" {
+  description = "Name of the bucket of the Cloud Storage route (globally unique). Required with gcs_route_filter."
+  type        = string
+  default     = null
+}
+
+variable "gcs_notification_topic_name" {
+  description = "Name of the Pub/Sub topic and subscription that carry the bucket's new-file notifications to the object storage ClickPipe."
+  type        = string
+  default     = "gcl-gcs-notifications"
+}
+
+variable "gcs_object_retention_days" {
+  description = "Days after which the log files in the bucket are deleted. The files are only a hand-over to ClickHouse; keep enough days to reload after a pipe failure."
+  type        = number
+  default     = 7
+
+  validation {
+    condition     = var.gcs_object_retention_days >= 1 && floor(var.gcs_object_retention_days) == var.gcs_object_retention_days
+    error_message = "gcs_object_retention_days must be a whole number of days, 1 or more."
+  }
+}
+
+variable "gcs_route_filter" {
+  description = "Log Router filter of the logs that go through Cloud Storage instead of Pub/Sub (hourly files, loaded by an object storage ClickPipe): for high-volume logs that do not have to arrive within seconds, e.g. logName=\"projects/<project>/logs/requests\". null = no Cloud Storage route. The Pub/Sub sink excludes the same logs. Set it when the deployment is created; to move logs that already arrive through Pub/Sub without a gap or a duplicate, follow docs/en/07-operations.md instead."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.gcs_route_filter == null || (var.gcs_bucket_name != null && var.gcs_bucket_location != null)
+    error_message = "gcs_route_filter needs gcs_bucket_name and gcs_bucket_location."
+  }
+}
+
 variable "gcp_project_id" {
   description = "Project whose logs are exported, and where the topic and the ClickPipes service account live."
   type        = string
@@ -98,7 +144,7 @@ variable "topic_storage_regions" {
 # --- ClickHouse Cloud -----------------------------------------------------------------------------
 
 variable "apply_schema" {
-  description = "Create the database, tables and materialized views (sql/10..50) with tools/chq.py during apply. Needs python3 and clickhousectl. Set false to run the SQL yourself before applying the pipe."
+  description = "Create the database, tables and materialized views (sql/10..50, and sql/60 with gcs_route_filter) with tools/chq.py during apply. Needs python3 and clickhousectl. Set false to run the SQL yourself before applying the pipe."
   type        = bool
   default     = true
 }
@@ -111,6 +157,23 @@ variable "clickhouse_service_id" {
     condition     = can(regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", var.clickhouse_service_id))
     error_message = "clickhouse_service_id must be the service UUID."
   }
+}
+
+variable "gcs_pipe_enabled" {
+  description = "Create the object storage ClickPipe of the Cloud Storage route. Leave false on the first apply: the pipe cannot be created until Cloud Logging has written the first file to the bucket (about an hour after the sink is created). Then set true and apply again."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.gcs_pipe_enabled || var.gcs_route_filter != null
+    error_message = "gcs_pipe_enabled needs gcs_route_filter."
+  }
+}
+
+variable "gcs_pipe_name" {
+  description = "Name of the object storage ClickPipe of the Cloud Storage route."
+  type        = string
+  default     = "gcl-gcs-v1"
 }
 
 variable "landing_ttl_days" {

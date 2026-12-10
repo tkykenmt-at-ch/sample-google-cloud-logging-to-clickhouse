@@ -1,4 +1,5 @@
-# Tables and materialized views (L0, L1, MV1, L3 rollup, noise counts) from sql/.
+# Tables and materialized views (L0, L1, MV1, L3 rollup, noise counts, and the Cloud Storage landing table
+# when gcs_route_filter is set) from sql/.
 # The ClickHouse provider has no resource for DDL, so tools/chq.py runs the files through the Cloud Query API.
 # Every statement is CREATE ... IF NOT EXISTS, so re-running is safe, and it also means a changed TTL or
 # definer does not reach existing tables: change those with ALTER TABLE (docs/en/07-operations.md).
@@ -18,18 +19,18 @@ resource "terraform_data" "schema" {
 }
 
 locals {
-  # Names fixed by sql/10..50. Change them there first if you rename anything.
+  # Names fixed by sql/10..60. Change them there first if you rename anything.
   database      = "gcl"
   landing_table = "gcl_landing_v1"
   logs_table    = "gcl_logs_v1"
 
-  schema_files = [
+  schema_files = concat([
     "sql/10_landing_v1.sql",
     "sql/20_logs_v1.sql",
     "sql/30_logs_v1_mv.sql",
     "sql/40_rollup_1m_v1.sql",
     "sql/50_noise_rollup_v1.sql",
-  ]
+  ], local.gcs_route ? ["sql/60_gcs_landing_v1.sql"] : [])
 }
 
 # The pipe writes only the Pub/Sub virtual columns into the existing L0; MV1 does the parsing.

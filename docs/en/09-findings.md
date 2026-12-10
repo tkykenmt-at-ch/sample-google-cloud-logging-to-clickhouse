@@ -524,6 +524,8 @@ Authentication used a service account key.
   No firewall log arrived through Pub/Sub.
 - The notifications for the files of the 07:00 hour were in the notification subscription before the pipe existed.
   The pipe, created without an initial load, loaded them about one minute after it was created.
+- The files of the 08:00 hour were loaded at 09:07 and 09:10.
+  The counts for that hour also matched Cloud Logging (11,712 firewall log entries and 23,157 `stderr` log entries).
 - With `scaling.replicas` on an object storage pipe, the sizing call after creation failed with `UNPROCESSABLE_CONTENT: replicas count is not supported for this source type` (provider 3.37).
   The pipe itself was created but did not enter the Terraform state.
   Without `scaling`, the pipe is created with 0.125 vCPU and 0.5 GiB.

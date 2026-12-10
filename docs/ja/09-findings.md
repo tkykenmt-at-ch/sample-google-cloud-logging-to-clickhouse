@@ -571,6 +571,8 @@ ClickPipes の Workload Identity（Private Preview）を、組織で有効にし
   ファイアウォールのログが Pub/Sub 経由で届いた行は 0。
 - 07:00 台のファイルの通知は、パイプを作る前から通知用のサブスクリプションにあった。
   初期ロードなしのパイプが、作成の約 1 分後にこれらを取り込んだ。
+- 08:00 台のファイルは 09:07 と 09:10 に取り込まれた。
+  この 1 時間の件数も Cloud Logging と一致した（ファイアウォールのログ 11,712 件、`stderr` のログ 23,157 件）。
 - オブジェクトストレージのパイプに `scaling.replicas` を指定すると、作成の後の大きさの設定が `UNPROCESSABLE_CONTENT: replicas count is not supported for this source type` で失敗した（プロバイダ 3.37）。
   パイプ自体は作られていて、Terraform の state には入らなかった。
   `scaling` を指定しなければ、0.125 vCPU、0.5 GiB で作られる。

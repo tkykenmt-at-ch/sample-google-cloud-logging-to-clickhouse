@@ -41,8 +41,9 @@ resource "google_logging_project_sink" "to_pubsub" {
   unique_writer_identity = true
   description            = "Route logs to Pub/Sub for ClickHouse Cloud (ClickPipes)"
 
+  # With the Cloud Storage route (gcs.tf), its logs are excluded here so that each log takes one route.
   dynamic "exclusions" {
-    for_each = var.sink_exclusions
+    for_each = concat(var.sink_exclusions, local.gcs_route ? [{ name = "via-cloud-storage", filter = var.gcs_route_filter }] : [])
     content {
       name   = exclusions.value.name
       filter = exclusions.value.filter

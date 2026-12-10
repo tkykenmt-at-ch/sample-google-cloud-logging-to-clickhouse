@@ -33,6 +33,9 @@ The ClickHouse Terraform provider has no resource for DDL.
 Every statement is `CREATE ... IF NOT EXISTS`, so re-running leaves existing tables unchanged.
 For the same reason, changing a TTL or similar value after creation does not reach existing tables (see "Changing settings after creation").
 
+The same Terraform configuration can also create a route that ingests some of the logs through Cloud Storage.
+Step 5 lists the resources it adds.
+
 ## Prerequisites
 
 - A ClickHouse Cloud service (26.6 or later). Restrict the topic's message storage to the same region with `topic_storage_regions` (step 2).
@@ -90,6 +93,7 @@ All variables and defaults are in `terraform/variables.tf`, and invalid values a
 | `pipe_seek_type` | `latest` | Start position of a new managed subscription. Leave as is: the topic keeps no messages |
 | `pipe_replicas` etc. | 1 replica, smallest size (an estimated 7 MB/s) | A trial value. In production, use the size and number from "Estimating size" in [planning](02-planning.md) |
 | `clickstack_connection_id` | None | To create the ClickStack source and dashboard (step 4) |
+| `gcs_route_filter` etc. | None | To ingest high-volume logs that need not arrive within seconds through Cloud Storage (step 5) |
 
 ### 3. Check the plan, then apply
 
@@ -100,6 +104,7 @@ terraform plan
 
 Check the resources to be created and the sink `filter` in the plan output.
 Without ClickStack, 10 resources are created (including `terraform_data.subscription_cleanup`, which waits during destroy; 9 with `service_account_key_file`, 8 with `clickpipes_auth = "workload_identity"`).
+With the Cloud Storage route (step 5), the first apply creates 10 more and the second apply 1 more.
 
 ```bash
 terraform apply
@@ -108,7 +113,7 @@ terraform apply
 Apply does the following. The pipe is created last; the first two do not depend on each other and can run in either order:
 
 1. Create the topic, sink, IAM, and service account.
-2. Run `sql/10` to `sql/50` to create the tables and MVs (skipped with `apply_schema = false`).
+2. Run `sql/10` to `sql/50` to create the tables and MVs (skipped with `apply_schema = false`). With `gcs_route_filter`, `sql/60` runs as well.
 3. Create the ClickPipe with the existing L0 as its destination.
 
 ### 4. Create the ClickStack source (optional)
@@ -120,7 +125,99 @@ Add `clickstack_connection_id` to `terraform.tfvars` and apply again; this creat
 terraform apply
 ```
 
-### 5. Check that it works
+### 5. Add the Cloud Storage route (optional)
+
+High-volume logs that need not arrive within seconds avoid the Pub/Sub publish and delivery charges when they go through Cloud Storage ("Cloud Storage route" in [Design](01-design.md)).
+With `gcs_route_filter`, the logs that match the filter go through Cloud Storage and the other logs go through Pub/Sub.
+Cloud Logging writes to Cloud Storage in hourly files, so logs on this route arrive about 10 minutes to 1 hour 10 minutes late.
+
+```mermaid
+flowchart LR
+  LR["Log Router"]
+  S1["Pub/Sub sink<br/>excludes the logs that match the filter"]
+  S2["Cloud Storage sink<br/>only the logs that match the filter"]
+  TP["Pub/Sub topic"]
+  B["Bucket<br/>hourly files"]
+  CP1["ClickPipe<br/>Pub/Sub"]
+  CP2["ClickPipe<br/>object storage"]
+  GL["gcl_gcs_landing_v1"]
+  L0["gcl_landing_v1<br/>L0"]
+  LR --> S1 --> TP --> CP1 --> L0
+  LR --> S2 --> B --> CP2 --> GL --> L0
+```
+
+Add these three lines to `terraform.tfvars`:
+
+```hcl
+gcs_route_filter    = "logName=\"projects/<project>/logs/requests\""   # the logs that go through Cloud Storage
+gcs_bucket_name     = "<bucket>"                                       # globally unique
+gcs_bucket_location = "asia-northeast1"                                # the region of the ClickHouse Cloud service
+```
+
+They add the following resources:
+
+| Where | Resource | Role | Defined in |
+|---|---|---|---|
+| Google Cloud | Bucket | Destination of the Cloud Storage sink. Files are deleted after 7 days (`gcs_object_retention_days`) | `terraform/gcs.tf` |
+| Google Cloud | Notification Pub/Sub topic and subscription, bucket notification | Tell the pipe about new files ([unordered mode](https://clickhouse.com/docs/integrations/clickpipes/object-storage/google-cloud-storage/unordered-mode)) | `terraform/gcs.tf` |
+| Google Cloud | Cloud Storage sink | Writes the logs that match the filter to the bucket | `terraform/gcs.tf` |
+| Google Cloud | Exclusion on the Pub/Sub sink (`via-cloud-storage`) | Keeps the same logs out of the topic | `terraform/gcp.tf` |
+| Google Cloud | IAM on the bucket, topic and subscription | Sink writes, notification publishing, ClickPipes reads | `terraform/gcs.tf` |
+| ClickHouse Cloud | Table `gcl_gcs_landing_v1` and its MV | Pass the lines of the files to L0 | `sql/60` |
+| ClickHouse Cloud | Object storage ClickPipe | Loads the files of the bucket (created by the second apply) | `terraform/gcs.tf` |
+
+Apply twice.
+A continuous pipe cannot be created on an empty bucket, and Cloud Logging writes the first file about an hour after the sink is created.
+
+```bash
+# First apply: the bucket, notifications, sink, table and MV
+gcloud services enable storage.googleapis.com --project <project>
+terraform apply
+
+# Wait for the first file (around 7 to 10 minutes into the next hour)
+gcloud storage ls "gs://$(terraform output -raw gcs_bucket)/"
+```
+
+Once the first file is there, add this line to `terraform.tfvars` and apply again:
+
+```hcl
+gcs_pipe_enabled = true
+```
+
+```bash
+terraform apply
+terraform output gcs_clickpipe_state   # Running
+```
+
+The files written while you waited are loaded as well.
+Their notifications are still in the subscription, and the pipe reads from them once it exists.
+Notifications expire after 7 days, so run the second apply before that.
+
+The `MessageId` in L1 tells the routes apart: it is empty on rows from Cloud Storage.
+
+```sql
+SELECT LogName, countIf(MessageId != '') AS via_pubsub, countIf(MessageId = '') AS via_gcs
+FROM gcl.gcl_logs_v1
+WHERE Timestamp > now() - INTERVAL 3 HOUR
+GROUP BY LogName
+ORDER BY LogName;
+```
+
+Notes:
+
+- **Set it when you create the deployment.**
+  Adding logs that already arrive through Pub/Sub to `gcs_route_filter` later can put the logs around the change on both routes or on neither, because a sink that is created or changed takes a few minutes to apply to every log.
+  To move them without a gap or a duplicate, follow "Moving a subset of logs to a Cloud Storage route, and back" in [Operations](07-operations.md).
+- `sink_exclusions` apply to both sinks.
+- The object storage ClickPipe authenticates the same way as the Pub/Sub ClickPipe (`clickpipes_auth`).
+- The object storage ClickPipe has a fixed size, the smallest one (0.125 vCPU, 0.5 GiB).
+- Put the bucket in the same region as the ClickHouse Cloud service.
+  In another region, reading the files incurs data transfer charges.
+  Writing and reading the files also incurs Cloud Storage operation charges ([Cloud Storage pricing](https://cloud.google.com/storage/pricing)).
+- `terraform destroy` cannot delete a bucket that still holds files.
+  To delete it together with its files, set `gcs_bucket_force_destroy = true`, apply, and then destroy.
+
+### 6. Check that it works
 
 ```bash
 terraform output clickpipe_state   # Running

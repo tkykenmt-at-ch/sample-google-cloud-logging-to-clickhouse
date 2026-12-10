@@ -227,7 +227,7 @@ Treat ClickHouse as a copy for analysis alongside other logs.
 
 - High-volume logs that need not arrive within seconds can be ingested through a Cloud Storage sink and an object storage ClickPipe. Those logs incur no Pub/Sub publish or delivery charge; instead they incur Cloud Storage storage and operation charges ([pricing](https://cloud.google.com/storage/pricing)) and the compute of one more pipe. An object storage ClickPipe has no charge for the amount ingested ([ClickPipes billing](https://clickhouse.com/docs/products/cloud/reference/billing/clickpipes/clickpipes-for-streaming-and-object-storage)). (docs)
 - Cloud Logging writes files to Cloud Storage once an hour, so these logs arrive later. In testing, rows arrived about 10 minutes to 1 hour 10 minutes after the entry's timestamp. (verified)
-- Rows read from Cloud Storage enter L0 through a dedicated table and MV, and from L0 on they flow as rows from Pub/Sub do. The procedure is "Moving a subset of logs to a Cloud Storage route, and back" in [Operations](07-operations.md). (verified)
+- Rows read from Cloud Storage enter L0 through a dedicated table and MV, and from L0 on they flow as rows from Pub/Sub do. To use this route from the start, create it with `gcs_route_filter` in Terraform (step 5 of [Setup](04-setup.md)). To move logs that already arrive through Pub/Sub, follow "Moving a subset of logs to a Cloud Storage route, and back" in [Operations](07-operations.md). (verified)
 
 **Authentication and network**
 

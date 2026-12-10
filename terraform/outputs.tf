@@ -18,6 +18,21 @@ output "clickstack_source_id" {
   value       = one(clickhouse_clickstack_source.logs[*].id)
 }
 
+output "gcs_bucket" {
+  description = "Bucket of the Cloud Storage route, or null when gcs_route_filter is not set."
+  value       = one(google_storage_bucket.logs[*].name)
+}
+
+output "gcs_clickpipe_id" {
+  description = "ID of the object storage ClickPipe of the Cloud Storage route, or null until gcs_pipe_enabled is true."
+  value       = one(clickhouse_clickpipe.gcs[*].id)
+}
+
+output "gcs_clickpipe_state" {
+  description = "State of the object storage ClickPipe right after apply, or null until gcs_pipe_enabled is true."
+  value       = one(clickhouse_clickpipe.gcs[*].state)
+}
+
 output "sink_writer_identity" {
   description = "Identity the sink publishes as (granted roles/pubsub.publisher on the topic)."
   value       = google_logging_project_sink.to_pubsub.writer_identity

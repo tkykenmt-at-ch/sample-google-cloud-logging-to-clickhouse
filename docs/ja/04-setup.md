@@ -42,6 +42,9 @@ ClickHouse の Terraform プロバイダには DDL を実行するリソース�
 どの文も `CREATE ... IF NOT EXISTS` なので、再実行しても既存のテーブルは変わりません。
 そのため、作成後に TTL などの値を変えても、既存のテーブルには反映されません（「作成後に設定を変える」を参照）。
 
+一部のログを Cloud Storage 経由で取り込む経路も、同じ Terraform で作れます。
+追加で作るリソースは、手順 5 にあります。
+
 ## 前提
 
 - ClickHouse Cloud のサービス（26.6 以降）。
@@ -100,6 +103,7 @@ cp terraform.tfvars.example terraform.tfvars
 | `pipe_seek_type` | `latest` | 新しい管理サブスクリプションの開始位置。トピックに保持がないので、通常は変えない |
 | `pipe_replicas` など | 1 レプリカ、最小サイズ（推定で約 7 MB/s） | 検証向けの値。本番では [計画](02-planning.md) の「大きさの見積もり方」で決めた大きさと数にする |
 | `clickstack_connection_id` | なし | ClickStack のソースとダッシュボードを作るとき（下の 4） |
+| `gcs_route_filter` など | なし | 量が多く、数秒で届く必要のないログを Cloud Storage 経由で取り込むとき（下の 5） |
 
 ### 3. 計画を確かめてから適用する
 
@@ -110,6 +114,7 @@ terraform plan
 
 `plan` の出力で、作られるリソースとシンクのフィルタ（`filter`）を確かめます。
 ClickStack を使わない場合、作られるリソースは 10 個です（削除時の待ち合わせ用の `terraform_data.subscription_cleanup` を含む。`service_account_key_file` を指定した場合は 9 個、`clickpipes_auth = "workload_identity"` の場合は 8 個）。
+Cloud Storage 経由の経路も作る場合（手順 5）は、1 回目の適用で 10 個、2 回目の適用で 1 個増えます。
 
 ```bash
 terraform apply
@@ -121,6 +126,7 @@ ClickPipe の作成は最後です。
 
 1. トピック、シンク、IAM、サービスアカウントを作る。
 2. `sql/10`〜`sql/50` を実行し、テーブルと MV を作成する（`apply_schema = false` の場合はスキップする）。
+   `gcs_route_filter` を指定した場合は、`sql/60` も実行する。
 3. 既存の L0 を宛先にして ClickPipe を作る。
 
 ### 4. ClickStack のソースを作る（任意）
@@ -132,7 +138,101 @@ ClickStack の Team Settings の Connections で、このサービスへの接�
 terraform apply
 ```
 
-### 5. 動作を確認する
+### 5. Cloud Storage 経由の経路も作る（任意）
+
+量が多く、数秒で届く必要のないログは、Cloud Storage を経由させると、Pub/Sub の公開と配信の料金がかかりません（[設計](01-design.md) の「Cloud Storage を経由する経路」）。
+`gcs_route_filter` を指定すると、フィルタに一致するログだけが Cloud Storage を経由し、残りのログは Pub/Sub を経由します。
+Cloud Logging は Cloud Storage へ 1 時間ごとにファイルを書くので、この経路のログは 10 分から 1 時間 10 分ほど遅れて届きます。
+
+```mermaid
+flowchart LR
+  LR["Log Router"]
+  S1["Pub/Sub へのシンク<br/>フィルタに一致するログを除外"]
+  S2["Cloud Storage へのシンク<br/>フィルタに一致するログだけ"]
+  TP["Pub/Sub トピック"]
+  B["バケット<br/>1 時間ごとのファイル"]
+  CP1["ClickPipe<br/>Pub/Sub"]
+  CP2["ClickPipe<br/>オブジェクトストレージ"]
+  GL["gcl_gcs_landing_v1"]
+  L0["gcl_landing_v1<br/>L0"]
+  LR --> S1 --> TP --> CP1 --> L0
+  LR --> S2 --> B --> CP2 --> GL --> L0
+```
+
+`terraform.tfvars` に次の 3 行を足します。
+
+```hcl
+gcs_route_filter    = "logName=\"projects/<project>/logs/requests\""   # Cloud Storage 経由にするログ
+gcs_bucket_name     = "<bucket>"                                       # 全体で一意の名前
+gcs_bucket_location = "asia-northeast1"                                # ClickHouse Cloud のサービスと同じリージョン
+```
+
+追加で作るリソースは次のとおりです。
+
+| 場所 | リソース | 役割 | 定義 |
+|---|---|---|---|
+| Google Cloud | バケット | Cloud Storage へのシンクの送信先。ファイルは 7 日後に削除する（`gcs_object_retention_days`） | `terraform/gcs.tf` |
+| Google Cloud | 通知用の Pub/Sub トピックとサブスクリプション、バケットの通知 | 新しいファイルをパイプに知らせる（[順不同モード](https://clickhouse.com/docs/integrations/clickpipes/object-storage/google-cloud-storage/unordered-mode)） | `terraform/gcs.tf` |
+| Google Cloud | Cloud Storage へのシンク | フィルタに一致するログをバケットへ書く | `terraform/gcs.tf` |
+| Google Cloud | Pub/Sub へのシンクの除外フィルタ（`via-cloud-storage`） | 同じログをトピックへ送らない | `terraform/gcp.tf` |
+| Google Cloud | バケット、トピック、サブスクリプションの IAM | シンクの書き込み、通知の公開、ClickPipes の読み取り | `terraform/gcs.tf` |
+| ClickHouse Cloud | テーブル `gcl_gcs_landing_v1` と MV | ファイルの行を L0 に渡す | `sql/60` |
+| ClickHouse Cloud | オブジェクトストレージの ClickPipe | バケットのファイルを取り込む（2 回目の適用で作る） | `terraform/gcs.tf` |
+
+適用は 2 回に分けます。
+空のバケットには継続取り込みのパイプを作れず、Cloud Logging が最初のファイルを書くのは、シンクを作った約 1 時間後だからです。
+
+```bash
+# 1 回目：バケット、通知、シンク、テーブルと MV を作る
+gcloud services enable storage.googleapis.com --project <project>
+terraform apply
+
+# 最初のファイルが書かれるまで待つ（次の時間の 7〜10 分ごろ）
+gcloud storage ls "gs://$(terraform output -raw gcs_bucket)/"
+```
+
+最初のファイルが書かれたら、`terraform.tfvars` に次の行を足して、もう一度適用します。
+
+```hcl
+gcs_pipe_enabled = true
+```
+
+```bash
+terraform apply
+terraform output gcs_clickpipe_state   # Running
+```
+
+待っている間に書かれたファイルも取り込まれます。
+ファイルの通知がサブスクリプションに残っていて、パイプは作成後にその通知から読むためです。
+通知は 7 日で消えるので、2 回目の適用はそれまでに行います。
+
+経路ごとの行数は、L1 の `MessageId` で見分けられます。
+Cloud Storage 経由の行は `MessageId` が空です。
+
+```sql
+SELECT LogName, countIf(MessageId != '') AS via_pubsub, countIf(MessageId = '') AS via_gcs
+FROM gcl.gcl_logs_v1
+WHERE Timestamp > now() - INTERVAL 3 HOUR
+GROUP BY LogName
+ORDER BY LogName;
+```
+
+注意点：
+
+- **導入のときに指定します。**
+  既に Pub/Sub 経由で届いているログを後から `gcs_route_filter` に加えると、切り替えの前後のログが両方の経路に入るか、どちらにも入らないことがあります。
+  シンクの作成や変更がすべてのログに効くまでに、数分かかるためです。
+  欠損も重複も出さずに移すときは、[運用](07-operations.md) の「一部のログを Cloud Storage 経由に移す、Pub/Sub 経由に戻す」の手順を使います。
+- `sink_exclusions` は、両方のシンクに適用されます。
+- オブジェクトストレージの ClickPipe は、Pub/Sub の ClickPipe と同じ認証（`clickpipes_auth`）で読みます。
+- オブジェクトストレージの ClickPipe の大きさは、最小（0.125 vCPU、0.5 GiB）で固定です。
+- バケットは、ClickHouse Cloud のサービスと同じリージョンに置きます。
+  別のリージョンに置くと、ファイルの読み出しにデータ転送の料金がかかります。
+  ファイルの書き込みと読み出しには、Cloud Storage のオペレーションの料金もかかります（[Cloud Storage の料金](https://cloud.google.com/storage/pricing)）。
+- `terraform destroy` は、ファイルが残っているバケットを削除できません。
+  ファイルごと削除する場合は、`gcs_bucket_force_destroy = true` にして適用してから実行します。
+
+### 6. 動作を確認する
 
 ```bash
 terraform output clickpipe_state   # Running

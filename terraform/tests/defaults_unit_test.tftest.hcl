@@ -53,6 +53,107 @@ run "defaults" {
   }
 }
 
+run "no_gcs_route_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(google_storage_bucket.logs) == 0 && length(google_logging_project_sink.to_gcs) == 0 && length(clickhouse_clickpipe.gcs) == 0
+    error_message = "No Cloud Storage route without gcs_route_filter."
+  }
+
+  assert {
+    condition     = length(google_logging_project_sink.to_pubsub.exclusions) == 0
+    error_message = "The Pub/Sub sink has no exclusion by default."
+  }
+}
+
+run "gcs_route_first_apply" {
+  command = plan
+
+  variables {
+    gcs_route_filter    = "logName=\"projects/my-project/logs/requests\""
+    gcs_bucket_name     = "my-project-gcl"
+    gcs_bucket_location = "asia-northeast1"
+    sink_exclusions     = [{ name = "noise", filter = "severity=DEBUG" }]
+  }
+
+  assert {
+    condition     = google_logging_project_sink.to_gcs[0].filter == "(logName:\"projects/my-project/logs/\") AND (logName=\"projects/my-project/logs/requests\")"
+    error_message = "The Cloud Storage sink takes the route filter within the sink filter."
+  }
+
+  assert {
+    condition     = [for e in google_logging_project_sink.to_pubsub.exclusions : e.name] == ["noise", "via-cloud-storage"] && google_logging_project_sink.to_pubsub.exclusions[1].filter == "logName=\"projects/my-project/logs/requests\""
+    error_message = "The Pub/Sub sink must exclude the logs of the Cloud Storage route."
+  }
+
+  assert {
+    condition     = [for e in google_logging_project_sink.to_gcs[0].exclusions : e.name] == ["noise"]
+    error_message = "The Cloud Storage sink keeps the noise exclusions."
+  }
+
+  assert {
+    condition     = one(google_storage_bucket.logs[0].lifecycle_rule[0].condition).age == 7 && google_storage_bucket.logs[0].force_destroy == false
+    error_message = "The bucket deletes files after 7 days and is not force-destroyed by default."
+  }
+
+  assert {
+    condition     = length(clickhouse_clickpipe.gcs) == 0
+    error_message = "The object storage pipe waits for gcs_pipe_enabled."
+  }
+
+  assert {
+    condition     = length(google_pubsub_subscription_iam_member.clickpipes_notifications) == 2
+    error_message = "ClickPipes needs subscriber and viewer on the notification subscription."
+  }
+}
+
+run "gcs_route_with_pipe" {
+  command = plan
+
+  variables {
+    gcs_route_filter    = "logName=\"projects/my-project/logs/requests\""
+    gcs_bucket_name     = "my-project-gcl"
+    gcs_bucket_location = "asia-northeast1"
+    gcs_pipe_enabled    = true
+  }
+
+  assert {
+    condition     = clickhouse_clickpipe.gcs[0].destination.table == "gcl_gcs_landing_v1" && clickhouse_clickpipe.gcs[0].destination.managed_table == false
+    error_message = "The object storage pipe writes to the landing table created by sql/60."
+  }
+
+  assert {
+    condition     = clickhouse_clickpipe.gcs[0].source.object_storage.is_continuous && clickhouse_clickpipe.gcs[0].source.object_storage.skip_initial_load && clickhouse_clickpipe.gcs[0].source.object_storage.url == "https://storage.googleapis.com/my-project-gcl/**/*.json"
+    error_message = "The object storage pipe is continuous, driven by notifications, without the initial load."
+  }
+
+  assert {
+    condition     = clickhouse_clickpipe.gcs[0].source.object_storage.authentication == "SERVICE_ACCOUNT"
+    error_message = "The object storage pipe uses the same authentication as the Pub/Sub pipe."
+  }
+}
+
+run "rejects_gcs_route_without_bucket" {
+  command = plan
+
+  variables {
+    gcs_route_filter = "logName=\"projects/my-project/logs/requests\""
+  }
+
+  expect_failures = [var.gcs_route_filter]
+}
+
+run "rejects_gcs_pipe_without_route" {
+  command = plan
+
+  variables {
+    gcs_pipe_enabled = true
+  }
+
+  expect_failures = [var.gcs_pipe_enabled]
+}
+
 run "toggles" {
   command = plan
 

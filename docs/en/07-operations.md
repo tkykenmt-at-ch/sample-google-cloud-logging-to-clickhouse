@@ -255,7 +255,7 @@ The Pub/Sub route delivers logs within seconds, but its publish and delivery cha
 High-volume logs that need not arrive within seconds (firewall logs, for example) can move to a route made of a Cloud Storage sink and an object storage ClickPipe.
 Cloud Logging writes to Cloud Storage in hourly files, so logs take longer to arrive on this route.
 In testing, each hour's files were written 7 to 10 minutes into the next hour, and rows arrived about 10 minutes to 1 hour 10 minutes after the log's timestamp.
-The documentation says entries typically appear within 2 to 3 hours ([Logs routed to Cloud Storage](https://cloud.google.com/logging/docs/export/storage)).
+The documentation says entries are saved in hourly batches, and that it might take 2 to 3 hours before the first entries begin to appear ([Logs routed to Cloud Storage](https://cloud.google.com/logging/docs/export/storage)).
 
 This section moves the chosen logs (filter F below) to the Cloud Storage route from a boundary time T, and back to Pub/Sub from a boundary time T2.
 Unlike the other procedures, T and T2 are values of the LogEntry `timestamp`.

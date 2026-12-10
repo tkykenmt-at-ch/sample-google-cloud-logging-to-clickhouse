@@ -290,7 +290,7 @@ Pub/Sub を経由する経路はログを数秒で届けますが、公開と配
 量が多く、数秒で届く必要のないログ（ファイアウォールのログなど）は、Cloud Storage へのシンクとオブジェクトストレージの ClickPipe で取り込む経路に移せます。
 Cloud Logging は Cloud Storage へ 1 時間ごとにファイルを書くので、この経路ではログが届くまでに時間がかかります。
 検証では、各時間帯のファイルが次の時間の 7〜10 分に書かれ、行はログの時刻の約 10 分後から 1 時間 10 分後に届きました。
-公式資料では、通常 2〜3 時間以内に現れるとされています（[Cloud Storage に転送されたログ](https://cloud.google.com/logging/docs/export/storage)）。
+公式資料では、ログは 1 時間ごとにまとめて保存され、最初のログが現れ始めるまでに 2〜3 時間かかることがあるとされています（[Cloud Storage に転送されたログ](https://cloud.google.com/logging/docs/export/storage)）。
 
 この節では、対象のログ（以下、フィルタ F）を境界時刻 T から Cloud Storage 経由に移す手順と、境界時刻 T2 から Pub/Sub 経由に戻す手順を示します。
 ほかの手順と違い、T と T2 は LogEntry の `timestamp` で決めます。
